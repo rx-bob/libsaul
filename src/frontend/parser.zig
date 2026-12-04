@@ -215,6 +215,11 @@ pub const Parser = struct {
                 self.skipSeparators();
                 continue;
             }
+            if (self.current.kind == .identifier and std.mem.eql(u8, self.current.lexeme, "monitor")) {
+                try kids.append(self.allocator, try self.parseMonitor());
+                self.skipSeparators();
+                continue;
+            }
             const item = switch (self.current.kind) {
                 .kw_field => blk: {
                     _ = self.advance();
@@ -259,6 +264,22 @@ pub const Parser = struct {
         var params: std.ArrayListUnmanaged(NodeId) = .empty;
         if (self.current.kind == .l_paren) try self.parseParams(&params);
         return self.node(.action_decl, self.join(start.span, self.previousSpan()), name.lexeme, "action", params.items);
+    }
+
+    fn parseMonitor(self: *Parser) !NodeId {
+        const start = self.advance();
+        const action = try self.expectIdentifier("expected monitored action name");
+        var effects: std.ArrayListUnmanaged(NodeId) = .empty;
+        if (self.current.kind == .identifier and std.mem.eql(u8, self.current.lexeme, "requires")) {
+            _ = self.advance();
+            while (true) {
+                const effect = try self.expectIdentifier("expected required effect name");
+                try effects.append(self.allocator, try self.node(.identifier, effect.span, effect.lexeme, "", &.{}));
+                if (self.current.kind != .comma) break;
+                _ = self.advance();
+            }
+        }
+        return self.node(.monitor_decl, self.join(start.span, self.previousSpan()), action.lexeme, "", effects.items);
     }
 
     fn parseEffect(self: *Parser) !NodeId {
@@ -382,6 +403,22 @@ pub const Parser = struct {
     }
 
     fn parseStatement(self: *Parser) !NodeId {
+        if (self.current.kind == .identifier and std.mem.eql(u8, self.current.lexeme, "expect") and self.lookahead.kind == .identifier) {
+            const start = self.advance();
+            var mode: []const u8 = "required";
+            if (self.lookahead.kind == .identifier) {
+                const candidate = self.current.lexeme;
+                if (std.mem.eql(u8, candidate, "optional") or std.mem.eql(u8, candidate, "forbidden") or
+                    std.mem.eql(u8, candidate, "ordered"))
+                {
+                    mode = self.advance().lexeme;
+                }
+            }
+            const effect = try self.expectIdentifier("expected effect name after 'expect'");
+            if (self.current.kind != .l_paren) return error.ExpectedToken;
+            const args = try self.parseArguments();
+            return self.node(.expect_effect_stmt, self.join(start.span, self.previousSpan()), effect.lexeme, mode, args);
+        }
         if (self.current.kind == .kw_guard) {
             const start = self.advance();
             const condition = try self.parseExpression(0);

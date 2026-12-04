@@ -109,6 +109,19 @@ SaulBytes saul_replay_apply_environment(SaulReplay* replay, SaulBytes action_jso
  * is {"name":...,"args":[...]}. A successful call returns ok and result and
  * commits the successor world once. Finish includes the ordered effects array
  * (name, args, result) even when the subject later rejects that action.
+ * A monitored action can return effect_missing, effect_extra, effect_arguments,
+ * effect_forbidden, or effect_order. Its field path is ["effects", operation].
+ * The difference identifies the operation and observed index, where present.
+ * Expected and actual values contain the relevant argument arrays or null.
+ *
+ * In LAWS, "monitor action" enables checks and
+ * "monitor action requires effect, other_effect" establishes proof obligations.
+ * A proof handler can use "expect effect(args)" for one required call,
+ * "expect optional effect(args)" for zero or one, "expect forbidden
+ * effect(args)" for zero, and "expect ordered effect(args)" for one call in
+ * relative order. Repeat an expectation for multiplicity. Matching is
+ * unordered unless an expectation is marked ordered.
+
  */
 SaulBytes saul_replay_call_effect(SaulReplay* replay, SaulBytes effect_json);
 void saul_replay_free(SaulReplay* replay);

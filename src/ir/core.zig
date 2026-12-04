@@ -85,6 +85,15 @@ pub const MachineMetadata = struct {
 /// arguments and return a record with successor world and result.
 pub const Effect = struct { owner: SymId, name: SymId, function: FnId };
 
+pub const Monitor = struct {
+    step: FnId,
+    action: SymId,
+    required: []const SymId,
+    span: Span,
+};
+
+pub const EffectMode = enum { required, optional, forbidden, ordered };
+
 pub const Expr = union(enum) {
     variable: SymId,
     nat: u64,
@@ -100,6 +109,7 @@ pub const Expr = union(enum) {
     if_expr: struct { condition: PropId, then_expr: ExprId, else_expr: ExprId, is_guard: bool = false },
     match_expr: struct { value: ExprId, arms: []const MatchArm },
     choose: []const ExprId,
+    expect_effect: struct { effect: Effect, args: []const ExprId, mode: EffectMode, next: ExprId },
 };
 pub const FieldValue = struct { name: SymId, value: ExprId };
 pub const Pattern = union(enum) { wildcard, bind: SymId, constructor: struct { name: SymId, fields: []const Pattern } };
@@ -149,6 +159,7 @@ pub const CoreModule = struct {
     proof_decls: std.ArrayList(ProofDecl) = .empty,
     machines: std.ArrayList(MachineMetadata) = .empty,
     effects: std.ArrayList(Effect) = .empty,
+    monitors: std.ArrayList(Monitor) = .empty,
 
     pub fn init(backing_allocator: std.mem.Allocator) std.mem.Allocator.Error!CoreModule {
         const arena = try backing_allocator.create(std.heap.ArenaAllocator);

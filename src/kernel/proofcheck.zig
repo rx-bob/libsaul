@@ -16,6 +16,7 @@ pub fn check(module: *const core.CoreModule, diagnostics: *diag.DiagnosticBag) E
         .verified = std.AutoHashMap(core.SymId, void).init(diagnostics.allocator),
     };
     const start = diagnostics.len();
+    try checkMonitors(module, diagnostics);
     for (module.proof_decls.items, 0..) |proof_decl, proof_index| {
         if (proof_decl.role == .prelude) continue;
         const law_index = findLaw(module, proof_decl.name) orelse continue;
@@ -88,6 +89,59 @@ pub fn check(module: *const core.CoreModule, diagnostics: *diag.DiagnosticBag) E
         }
     }
     return diagnostics.len() == start;
+}
+
+fn checkMonitors(module: *const core.CoreModule, diagnostics: *diag.DiagnosticBag) Error!void {
+    for (module.monitors.items) |monitor| {
+        const handler = monitoredHandler(module, monitor) orelse {
+            try diagnostics.append(.{
+                .kind = .proof_failure,
+                .span = monitor.span,
+                .message = "monitored action requires a proof action handler",
+            });
+            continue;
+        };
+        for (monitor.required) |effect| {
+            if (guaranteesEffect(module, handler.value, effect)) continue;
+            try diagnostics.append(.{
+                .kind = .proof_failure,
+                .span = handler.span orelse monitor.span,
+                .message = try std.fmt.allocPrint(diagnostics.allocator,
+                    "action '{s}' omits the required effect '{s}' on at least one branch",
+                    .{ module.interner.get(monitor.action), module.interner.get(effect) }),
+            });
+        }
+    }
+}
+
+fn monitoredHandler(module: *const core.CoreModule, monitor: core.Monitor) ?core.MatchArm {
+    const body = for (module.definitions.items) |definition| {
+        if (definition.sig == monitor.step and definition.body != null) break definition.body.?;
+    } else return null;
+    const dispatch = module.expressions.items[@backingInt(body)];
+    if (dispatch != .match_expr) return null;
+    for (dispatch.match_expr.arms) |arm| {
+        if (arm.pattern == .constructor and arm.pattern.constructor.name == monitor.action) return arm;
+    }
+    return null;
+}
+
+fn guaranteesEffect(module: *const core.CoreModule, id: core.ExprId, effect: core.SymId) bool {
+    return switch (module.expressions.items[@backingInt(id)]) {
+        .expect_effect => |node| (node.effect.name == effect and (node.mode == .required or node.mode == .ordered)) or
+            guaranteesEffect(module, node.next, effect),
+        .let_bind => |node| guaranteesEffect(module, node.body, effect),
+        .if_expr => |node| guaranteesEffect(module, node.then_expr, effect) and guaranteesEffect(module, node.else_expr, effect),
+        .match_expr => |node| arms: {
+            for (node.arms) |arm| if (!guaranteesEffect(module, arm.value, effect)) break :arms false;
+            break :arms node.arms.len != 0;
+        },
+        .choose => |alternatives| branches: {
+            for (alternatives) |alternative| if (!guaranteesEffect(module, alternative, effect)) break :branches false;
+            break :branches alternatives.len != 0;
+        },
+        else => false,
+    };
 }
 
 const Verifier = struct {

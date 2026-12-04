@@ -29,6 +29,12 @@ pub const Choice = struct {
     alternatives: []const ir.ExprId,
 };
 
+pub const ExpectedEffect = struct {
+    name: ir.SymId,
+    arguments: []const Value,
+    mode: ir.EffectMode,
+};
+
 pub const Evaluator = struct {
     module: *const ir.CoreModule,
     allocator: std.mem.Allocator,
@@ -36,6 +42,8 @@ pub const Evaluator = struct {
     depth: usize = 0,
     branches: ?*std.ArrayList(Branch) = null,
     declaration: ?ir.FnId = null,
+    call_depth: usize = 0,
+    expected_effects: ?*std.ArrayList(ExpectedEffect) = null,
     choices: ?*std.ArrayList(Choice) = null,
     decisions: []const usize = &.{},
 
@@ -60,7 +68,11 @@ pub const Evaluator = struct {
             }
             const caller = self.declaration;
             self.declaration = id;
-            defer self.declaration = caller;
+            self.call_depth += 1;
+            defer {
+                self.declaration = caller;
+                self.call_depth -= 1;
+            }
             return self.expression(body, &bindings);
         }
         return error.MissingDefinition;
@@ -159,6 +171,18 @@ pub const Evaluator = struct {
                     } else return error.InvalidExpression;
                 }
                 break :blk .{ .record = fields };
+            },
+            .expect_effect => |expectation| blk: {
+                if (self.call_depth == 1) {
+                    if (self.expected_effects) |expected| {
+                        try expected.append(self.allocator, .{
+                            .name = expectation.effect.name,
+                            .arguments = try self.arguments(expectation.args, scope),
+                            .mode = expectation.mode,
+                        });
+                    }
+                }
+                break :blk self.expression(expectation.next, scope);
             },
             .choose => |alternatives| blk: {
                 if (alternatives.len == 0) return error.InvalidExpression;

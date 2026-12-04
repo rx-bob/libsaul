@@ -4,6 +4,7 @@ const eval = @import("../kernel/eval.zig");
 const runtime = @import("../kernel/value.zig");
 const codec = @import("json_codec.zig");
 const coverage = @import("coverage.zig");
+const effects = @import("effects.zig");
 
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
@@ -11,12 +12,6 @@ const Value = runtime.Value;
 const Error = codec.Error || error{ InvalidReplayOrder, ReplayTerminated, NoWorld, UnknownWorldField, UnknownEffect };
 
 pub const Operation = enum { init, action };
-
-const EffectCall = struct {
-    name: ir.SymId,
-    arguments: []const Value,
-    result: Value,
-};
 
 const Pending = struct {
     memory: Arena,
@@ -28,7 +23,8 @@ const Pending = struct {
     choices: []const eval.Choice,
     action_value: ?Value,
     fuel: usize,
-    effects: std.ArrayList(EffectCall) = .empty,
+    effects: std.ArrayList(effects.Call) = .empty,
+    expected_effects: ?[]const eval.ExpectedEffect = null,
 };
 
 pub const Session = struct {
@@ -214,6 +210,7 @@ pub const Session = struct {
         var evaluator = eval.Evaluator.init(self.module, scratch);
         var branches: std.ArrayList(eval.Branch) = .empty;
         var choices: std.ArrayList(eval.Choice) = .empty;
+        var expected_effects: std.ArrayList(eval.ExpectedEffect) = .empty;
         var action_value: ?Value = null;
         if (operation == .action) evaluator.choices = &choices;
         if (operation == .action and self.coverage_run != null and self.purpose == .normal) evaluator.branches = &branches;
@@ -224,6 +221,12 @@ pub const Session = struct {
                 const action = try codec.decodeAction(self.module, scratch, self.machine, json);
                 action_name = action.variant.name;
                 action_value = action;
+                for (self.module.monitors.items) |monitor| {
+                    if (monitor.step == self.machine.step_fn and monitor.action == action.variant.name) {
+                        evaluator.expected_effects = &expected_effects;
+                        break;
+                    }
+                }
                 // Evaluation can reuse values from the input state. Copy that state
                 // into the pending arena so the old arena can be released at commit.
                 const state = try self.state.?.clone(&memory);
@@ -243,6 +246,7 @@ pub const Session = struct {
             .choices = choices.items,
             .action_value = action_value,
             .fuel = evaluator.fuel,
+            .expected_effects = if (evaluator.expected_effects != null) expected_effects.items else null,
         };
     }
 
@@ -260,6 +264,9 @@ pub const Session = struct {
         const name = if (pending.action) |id| codec.shortName(self.module.interner.get(id)) else "init";
         var verdict: Verdict = .{ .action = name };
         try verdict.compare(self.module, scratch, pending.expected, observation, self.state);
+        if (pending.expected_effects) |expected| {
+            try verdict.compareEffects(self.module, scratch, expected, pending.effects.items);
+        }
         var successor = pending.expected.successor();
         var branches = pending.branches;
         var alternate_memory = Arena.init(self.allocator);
@@ -274,10 +281,12 @@ pub const Session = struct {
             while (try nextDecisions(scratch, choices)) |decisions| {
                 var history: std.ArrayList(eval.Choice) = .empty;
                 var journal: std.ArrayList(eval.Branch) = .empty;
+                var expected_effects: std.ArrayList(eval.ExpectedEffect) = .empty;
                 var evaluator = eval.Evaluator.init(self.module, scratch);
                 evaluator.fuel = fuel;
                 evaluator.choices = &history;
                 evaluator.decisions = decisions;
+                if (pending.expected_effects != null) evaluator.expected_effects = &expected_effects;
                 if (self.coverage_run != null and self.purpose == .normal) evaluator.branches = &journal;
                 const candidate = try codec.outcome(self.module, try evaluator.call(
                     self.machine.step_fn,
@@ -287,6 +296,9 @@ pub const Session = struct {
 
                 var alternate: Verdict = .{ .action = name };
                 try alternate.compare(self.module, scratch, candidate, observation, self.state);
+                if (pending.expected_effects != null) {
+                    try alternate.compareEffects(self.module, scratch, expected_effects.items, pending.effects.items);
+                }
                 if (alternate.kind == .matched) {
                     successor = if (candidate.successor()) |state| try state.clone(&alternate_memory) else null;
                     verdict = alternate;
@@ -376,16 +388,28 @@ fn candidateEvidence(allocator: Allocator, path: []const eval.Choice, verdict: V
     return .{ .alternatives = alternatives, .kind = @tagName(verdict.kind), .path = verdict.path.items };
 }
 
-const Evidence = union(enum) { none, text: []const u8, value: Value };
+const Evidence = union(enum) { none, text: []const u8, value: Value, arguments: []const Value };
 
 const Verdict = struct {
-    kind: enum { matched, status_mismatch, field_mismatch, reason_mismatch, host_crash } = .matched,
+    kind: enum {
+        matched,
+        status_mismatch,
+        field_mismatch,
+        reason_mismatch,
+        host_crash,
+        effect_missing,
+        effect_extra,
+        effect_arguments,
+        effect_forbidden,
+        effect_order,
+    } = .matched,
     action: []const u8,
     path: std.ArrayList(PathPart) = .empty,
     expected: Evidence = .none,
     actual: Evidence = .none,
     rejected_candidates: []const RejectedCandidate = &.{},
-    effects: []const EffectCall = &.{},
+    effects: []const effects.Call = &.{},
+    effect_difference: ?effects.Difference = null,
 
     fn compare(self: *Verdict, module: *const ir.CoreModule, scratch: Allocator, expected: codec.Outcome, actual: codec.Observation, pre_state: ?Value) Error!void {
         if (actual == .host_crash) {
@@ -415,6 +439,31 @@ const Verdict = struct {
                 }
             },
         }
+    }
+
+    fn compareEffects(
+        self: *Verdict,
+        module: *const ir.CoreModule,
+        allocator: Allocator,
+        expected: []const eval.ExpectedEffect,
+        actual: []const effects.Call,
+    ) Error!void {
+        if (self.kind != .matched) return;
+        const difference = try effects.compare(allocator, expected, actual) orelse return;
+        self.kind = switch (difference.kind) {
+            .missing => .effect_missing,
+            .extra => .effect_extra,
+            .arguments => .effect_arguments,
+            .forbidden => .effect_forbidden,
+            .order => .effect_order,
+        };
+        try self.path.appendSlice(allocator, &.{
+            .{ .field = "effects" },
+            .{ .field = module.interner.get(difference.name) },
+        });
+        self.expected = if (difference.expected) |args| .{ .arguments = args } else .none;
+        self.actual = if (difference.actual) |args| .{ .arguments = args } else .none;
+        self.effect_difference = difference;
     }
 
     // Typed observations have the same set of record fields as the corresponding
@@ -486,6 +535,13 @@ const Verdict = struct {
             }
             try json.endArray();
         }
+        if (self.effect_difference) |difference| {
+            try json.objectField("effect_difference");
+            try json.write(.{
+                .operation = module.interner.get(difference.name),
+                .observed_index = difference.observed_index,
+            });
+        }
         if (self.effects.len != 0) {
             try json.objectField("effects");
             try json.beginArray();
@@ -522,5 +578,10 @@ fn writeEvidence(json: *std.json.Stringify, module: *const ir.CoreModule, alloca
         .none => try json.write(null),
         .text => |text| try json.write(text),
         .value => |value| try codec.writeValue(json, module, allocator, value),
+        .arguments => |arguments| {
+            try json.beginArray();
+            for (arguments) |argument| try codec.writeValue(json, module, allocator, argument);
+            try json.endArray();
+        },
     }
 }

@@ -830,3 +830,168 @@ test "coverage requires the complete premise and the same action arguments" {
     try testing.expectEqualStrings("unknown", (try codec.field(requirements[2], "status")).string);
     try testing.expectEqual(false, (try codec.field(report, "requirements_met")).bool);
 }
+
+const monitored_laws =
+    \\machine Monitored
+    \\  field index: Bool
+    \\  world ttl: Nat
+    \\  init()
+    \\  action route(account: Nat)
+    \\  action cached()
+    \\  action empty()
+    \\  action independent()
+    \\  action ordered()
+    \\  action fallback()
+    \\  action shuffled()
+    \\  monitor route requires provider_query
+    \\  monitor cached
+    \\  monitor empty
+    \\  monitor independent requires provider_query, audit
+    \\  monitor ordered requires provider_query, audit
+    \\  monitor fallback requires provider_query
+    \\  monitor shuffled requires provider_query
+    \\  effect provider_query(account: Nat): Bool
+    \\  effect audit(): Bool
+    \\end
+;
+
+const monitored_proof =
+    \\require "LAWS"
+    \\implement Monitored
+    \\  def init() : StepResult(Monitored)
+    \\    StepResult.accepted(Monitored.new(index: true))
+    \\  end
+    \\  on route(account: Nat) do
+    \\    expect provider_query(account)
+    \\    self
+    \\  end
+    \\  on cached() do
+    \\    expect optional provider_query(1)
+    \\    self
+    \\  end
+    \\  on empty() do
+    \\    expect forbidden provider_query(1)
+    \\    self
+    \\  end
+    \\  on independent() do
+    \\    expect provider_query(1)
+    \\    expect audit()
+    \\    self
+    \\  end
+    \\  on ordered() do
+    \\    expect ordered provider_query(1)
+    \\    expect ordered audit()
+    \\    self
+    \\  end
+    \\  on fallback() do
+    \\    expect provider_query(1)
+    \\    reject :declined, self.with(index: false)
+    \\  end
+    \\  on shuffled() do
+    \\    choose
+    \\      expect provider_query(1)
+    \\      self.with(index: true)
+    \\    or
+    \\      expect provider_query(2)
+    \\      self.with(index: false)
+    \\    end
+    \\  end
+    \\end
+    \\implement MonitoredWorld
+    \\  def init() : StepResult(MonitoredWorld)
+    \\    StepResult.accepted(MonitoredWorld.new(ttl: 7))
+    \\  end
+    \\  def provider_query(self, account: Nat) : MonitoredWorld_provider_query_Effect
+    \\    MonitoredWorld_provider_query_Effect.new(world: self, result: true)
+    \\  end
+    \\  def audit(self) : MonitoredWorld_audit_Effect
+    \\    MonitoredWorld_audit_Effect.new(world: self, result: true)
+    \\  end
+    \\end
+;
+
+test "monitored effects match counts, arguments, order and service outcome together" {
+    const Replay = saul.conformance.replay.Session;
+    const init = "{\"status\":\"accepted\",\"state\":{\"index\":true}}";
+    const removed = "{\"status\":\"accepted\",\"state\":{\"index\":false}}";
+    const rejected = "{\"status\":\"rejected\",\"reason\":\"declined\",\"state\":{\"index\":false}}";
+    const query = "{\"name\":\"provider_query\",\"args\":[1]}";
+    const wrong_account = "{\"name\":\"provider_query\",\"args\":[2]}";
+    const audit = "{\"name\":\"audit\",\"args\":[]}";
+    const route = "{\"name\":\"route\",\"args\":[1]}";
+    const cached = "{\"name\":\"cached\",\"args\":[]}";
+    const empty = "{\"name\":\"empty\",\"args\":[]}";
+    const independent = "{\"name\":\"independent\",\"args\":[]}";
+    const ordered = "{\"name\":\"ordered\",\"args\":[]}";
+    const fallback = "{\"name\":\"fallback\",\"args\":[]}";
+    const shuffled = "{\"name\":\"shuffled\",\"args\":[]}";
+
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", monitored_laws, "PROOF", monitored_proof);
+    defer bundle.deinit();
+    try expectCompiled(&bundle);
+    const verified = try saul.verify(&bundle, testing.io);
+    try expectCompiled(&bundle);
+    try testing.expect(verified);
+    for ([_]struct {
+        action: []const u8,
+        calls: []const []const u8,
+        response: []const u8 = init,
+        kind: []const u8 = "matched",
+    }{
+        .{ .action = route, .calls = &.{query} },
+        .{ .action = route, .calls = &.{}, .kind = "effect_missing" },
+        .{ .action = route, .calls = &.{ query, query }, .kind = "effect_extra" },
+        .{ .action = route, .calls = &.{wrong_account}, .kind = "effect_arguments" },
+        .{ .action = cached, .calls = &.{} },
+        .{ .action = cached, .calls = &.{query} },
+        .{ .action = cached, .calls = &.{ query, query }, .kind = "effect_extra" },
+        .{ .action = empty, .calls = &.{} },
+        .{ .action = empty, .calls = &.{query}, .kind = "effect_forbidden" },
+        .{ .action = independent, .calls = &.{ audit, query } },
+        .{ .action = ordered, .calls = &.{ query, audit } },
+        .{ .action = ordered, .calls = &.{ audit, query }, .kind = "effect_order" },
+        .{ .action = fallback, .calls = &.{query}, .response = rejected },
+        .{ .action = fallback, .calls = &.{}, .response = rejected, .kind = "effect_missing" },
+        .{ .action = shuffled, .calls = &.{wrong_account}, .response = removed },
+        .{ .action = shuffled, .calls = &.{query}, .response = removed, .kind = "field_mismatch" },
+    }) |case| {
+        var replay = try Replay.start(&bundle.module, testing.allocator, "Monitored");
+        defer replay.deinit();
+        try replay.begin(.init, "[]");
+        try expectReplayKind(&replay, .init, init, "matched");
+        try replay.begin(.action, case.action);
+        for (case.calls) |call| {
+            const response = try replay.callEffect(call);
+            defer testing.allocator.free(response);
+            try testing.expectEqualStrings("{\"ok\":true,\"result\":true}", response);
+        }
+        const ttl = try replay.readWorld("ttl");
+        defer testing.allocator.free(ttl);
+        try testing.expectEqualStrings("{\"ok\":true,\"value\":7}", ttl);
+        const verdict = try replay.finish(.action, case.response);
+        defer testing.allocator.free(verdict);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const json = try codec.parse(arena.allocator(), verdict);
+        try testing.expectEqualStrings(case.kind, (try codec.field(json, "kind")).string);
+        if (std.mem.startsWith(u8, case.kind, "effect_")) {
+            const difference = try codec.field(json, "effect_difference");
+            const operation = if (std.mem.eql(u8, case.kind, "effect_order")) "audit" else "provider_query";
+            try testing.expectEqualStrings(operation, (try codec.field(difference, "operation")).string);
+            const path = (try codec.field(json, "field_path")).array.items;
+            try testing.expectEqualStrings("effects", path[0].string);
+            try testing.expectEqualStrings(operation, path[1].string);
+        }
+    }
+}
+
+test "proof verification rejects a branch that omits its declared required effect" {
+    const broken = try std.mem.replaceOwned(u8, testing.allocator, monitored_proof, "      expect provider_query(2)\n", "");
+    defer testing.allocator.free(broken);
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", monitored_laws, "PROOF", broken);
+    defer bundle.deinit();
+    try testing.expect(!try saul.verify(&bundle, testing.io));
+    const diagnostic = bundle.diagnostics.slice()[0];
+    try testing.expectEqual(.proof_failure, diagnostic.kind);
+    try testing.expect(std.mem.indexOf(u8, diagnostic.message, "omits the required effect 'provider_query'") != null);
+}

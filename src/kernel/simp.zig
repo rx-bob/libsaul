@@ -244,6 +244,7 @@ pub const Context = struct {
                 }
                 return self.allocTerm(.{ .call = .{ .name = signature.name, .args = args } });
             },
+            .expect_effect => |expectation| return self.normalizeExpr(expectation.next, calls, depth + 1),
             .choose => |alternatives| return self.normalizeChoice(alternatives, calls, depth + 1),
             .match_expr => |node| {
                 const subject = try self.normalizeExpr(node.value, calls, depth + 1);

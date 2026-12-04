@@ -40,6 +40,7 @@ pub const Desugarer = struct {
         try self.registerTypes();
         try self.registerSignatures();
         try self.registerMachineMetadata();
+        try self.registerMonitors();
         try self.lowerDefinitions();
         try self.lowerLawsAndProofs();
     }
@@ -347,6 +348,59 @@ pub const Desugarer = struct {
         }
     }
 
+    fn findEffect(self: *Desugarer, owner: core.SymId, name: []const u8) ?core.Effect {
+        const symbol = self.module.interner.find(name) orelse return null;
+        for (self.module.effects.items) |effect| {
+            if (effect.owner == owner and effect.name == symbol) return effect;
+        }
+        return null;
+    }
+
+    fn registerMonitors(self: *Desugarer) anyerror!void {
+        const allocator = self.module.allocator();
+        for (self.ast.childIds(self.ast.root)) |id| {
+            const decl = self.ast.get(id);
+            if (decl.kind != .machine_decl or decl.op.len != 0) continue;
+            const machine = (try self.findMachine(decl.name)) orelse continue;
+            const step = machine.step_fn orelse continue;
+            const owner = try self.module.intern(decl.name);
+            for (self.ast.childIds(id)) |child_id| {
+                const node = self.ast.get(child_id);
+                if (node.kind != .monitor_decl) continue;
+                const action = (try self.findAction(decl.name, node.name)) orelse {
+                    try self.report(node.span, .type_error, "monitor refers to an unknown service action");
+                    continue;
+                };
+                for (self.module.monitors.items) |monitor| {
+                    if (monitor.step == step and monitor.action == action.ctor) {
+                        try self.report(node.span, .type_error, "duplicate monitor for service action");
+                        break;
+                    }
+                } else {
+                    var required: std.ArrayList(core.SymId) = .empty;
+                    for (self.ast.childIds(child_id)) |effect_id| {
+                        const ref = self.ast.get(effect_id);
+                        const effect = self.findEffect(owner, ref.name) orelse {
+                            try self.report(ref.span, .type_error, "monitor requires an undeclared effect");
+                            continue;
+                        };
+                        if (std.mem.indexOfScalar(core.SymId, required.items, effect.name) != null) {
+                            try self.report(ref.span, .type_error, "duplicate required effect");
+                            continue;
+                        }
+                        try required.append(allocator, effect.name);
+                    }
+                    try self.module.monitors.append(allocator, .{
+                        .step = step,
+                        .action = action.ctor,
+                        .required = try required.toOwnedSlice(allocator),
+                        .span = node.span,
+                    });
+                }
+            }
+        }
+    }
+
     fn lowerDefinitions(self: *Desugarer) anyerror!void {
         const top = self.ast.childIds(self.ast.root);
         for (top) |id| {
@@ -412,6 +466,12 @@ pub const Desugarer = struct {
             };
             var branch_context = ExprContext.init(self, machine.name);
             branch_context.allow_choice = self.role == .proof and machine.world_owner == null;
+            for (self.module.monitors.items) |monitor| {
+                if (monitor.step == step_fn and monitor.action == action.ctor) {
+                    branch_context.monitored_owner = try self.module.intern(machine.name);
+                    break;
+                }
+            }
             try branch_context.bindings.append(self.module.allocator(), .{ .name = try self.module.intern("self"), .ty = machine.state });
             const params = self.ast.childIds(member_id);
             const handler_body = params[params.len - 1];
@@ -425,6 +485,18 @@ pub const Desugarer = struct {
             const action_pattern = core.Pattern{ .constructor = .{ .name = action.ctor, .fields = try binders.toOwnedSlice(self.module.allocator()) } };
             const expr = try branch_context.lowerBlock(handler_body, true, machine.state);
             try arms.append(self.module.allocator(), .{ .pattern = action_pattern, .value = expr, .span = member.span });
+        }
+        if (machine.world_owner != null and machine.actions.items.len == 0) {
+            // A world with fields or effects alone has no environment action
+            // values. Retain the verified world step signature without lowering
+            // an empty dispatcher.
+            const state = try self.module.addExpression(.{ .variable = try self.module.intern("self") });
+            const body = try self.module.addExpression(.{ .constructor = .{
+                .name = try self.module.intern("StepResult.accepted"),
+                .args = try self.module.allocator().dupe(core.ExprId, &.{state}),
+            } });
+            try self.module.addDefinition(.{ .sig = step_fn, .body = body, .role = self.role, .span = implement.span });
+            return;
         }
         const act_sym = try self.module.intern("act");
         const act_expr = try self.module.addExpression(.{ .variable = act_sym });
@@ -731,6 +803,7 @@ pub const Desugarer = struct {
 
 const ExprContext = struct {
     allow_choice: bool = false,
+    monitored_owner: ?core.SymId = null,
     lowerer: *Desugarer,
     machine_name: ?[]const u8,
     bindings: std.ArrayListUnmanaged(core.Param) = .empty,
@@ -1092,6 +1165,7 @@ const ExprContext = struct {
     fn lowerPropBlock(self: *ExprContext, id: NodeId) anyerror!core.PropId {
         const kids = self.lowerer.ast.childIds(id);
         if (kids.len == 0) return self.lowerer.module.addProposition(.{ .term_bool = try self.lowerer.module.addExpression(.{ .boolean = true }) });
+        for (kids[0 .. kids.len - 1]) |discarded| try self.rejectDiscardedTransitionStatements(discarded);
         const last = self.lowerer.ast.get(kids[kids.len - 1]);
         if (last.kind == .expr_stmt) return self.lowerProp(self.lowerer.ast.child(kids[kids.len - 1], 0).?);
         return self.lowerProp(kids[kids.len - 1]);
@@ -1101,13 +1175,20 @@ const ExprContext = struct {
         return self.lowerBlockAt(id, 0, wrap_accepted, expected);
     }
 
-    fn rejectDiscardedChoices(self: *ExprContext, id: NodeId) anyerror!void {
+    fn rejectDiscardedTransitionStatements(self: *ExprContext, id: NodeId) anyerror!void {
         const node = self.lowerer.ast.get(id);
-        if (node.kind == .choose_expr) {
-            _ = try self.invalidChoice(node.span);
-            return;
+        switch (node.kind) {
+            .choose_expr => {
+                _ = try self.invalidChoice(node.span);
+                return;
+            },
+            .expect_effect_stmt => {
+                try self.lowerer.report(node.span, .type_error, "effect expectation is outside a reachable transition");
+                return;
+            },
+            else => {},
         }
-        for (self.lowerer.ast.childIds(id)) |child| try self.rejectDiscardedChoices(child);
+        for (self.lowerer.ast.childIds(id)) |child| try self.rejectDiscardedTransitionStatements(child);
     }
 
     fn invalidChoice(self: *ExprContext, span: @import("../ir/span.zig").Span) anyerror!core.ExprId {
@@ -1129,6 +1210,26 @@ const ExprContext = struct {
         if (index >= statements.len) return l.module.addExpression(.{ .boolean = true });
         const stmt_id = statements[index];
         const stmt = l.ast.get(stmt_id);
+        if (stmt.kind == .expect_effect_stmt) {
+            const next = try self.lowerBlockAt(id, index + 1, wrap_accepted, expected);
+            const owner = (if (wrap_accepted) self.monitored_owner else null) orelse {
+                try l.report(stmt.span, .type_error, "effect expectations require a monitored service action");
+                return next;
+            };
+            const effect = l.findEffect(owner, stmt.name) orelse {
+                try l.report(stmt.span, .type_error, "expectation refers to an undeclared effect");
+                return next;
+            };
+            const args = try l.module.allocator().alloc(core.ExprId, l.ast.childIds(stmt_id).len);
+            const params = l.module.signatures.items[@backingInt(effect.function)].params[1..];
+            for (l.ast.childIds(stmt_id), args, 0..) |arg, *out, i| {
+                out.* = try self.lowerExpr(arg, if (i < params.len) params[i].ty else null);
+            }
+            const mode = std.meta.stringToEnum(core.EffectMode, stmt.op) orelse unreachable;
+            return l.module.addExpressionWithSpan(.{ .expect_effect = .{
+                .effect = effect, .args = args, .mode = mode, .next = next,
+            } }, stmt.span);
+        }
         if (stmt.kind == .guard_stmt) {
             const condition = try self.lowerProp(l.ast.child(stmt_id, 0).?);
             const success = try self.lowerBlockAt(id, index + 1, wrap_accepted, expected);
@@ -1137,7 +1238,7 @@ const ExprContext = struct {
             return l.module.addExpressionWithSpan(.{ .if_expr = .{ .condition = condition, .then_expr = success, .else_expr = rejected, .is_guard = true } }, stmt.span);
         }
         if (stmt.kind == .reject_stmt) {
-            for (statements[index + 1 ..]) |discarded| try self.rejectDiscardedChoices(discarded);
+            for (statements[index + 1 ..]) |discarded| try self.rejectDiscardedTransitionStatements(discarded);
             const reason = try self.lowerExpr(l.ast.child(stmt_id, 0).?, null);
             if (l.ast.child(stmt_id, 1)) |successor_id| {
                 if (!wrap_accepted) {
@@ -1165,7 +1266,7 @@ const ExprContext = struct {
             const value_id = l.ast.child(stmt_id, 0).?;
             const value_kind = l.ast.get(value_id).kind;
             if (index + 1 < statements.len) {
-                try self.rejectDiscardedChoices(value_id);
+                try self.rejectDiscardedTransitionStatements(value_id);
                 return self.lowerBlockAt(id, index + 1, wrap_accepted, expected);
             }
             if (wrap_accepted) switch (value_kind) {

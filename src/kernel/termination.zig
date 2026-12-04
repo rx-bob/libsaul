@@ -187,6 +187,10 @@ const Checker = struct {
                 try self.scanExpr(from, conditional.then_expr, locals, parameter_count);
                 try self.scanExpr(from, conditional.else_expr, locals, parameter_count);
             },
+            .expect_effect => |expectation| {
+                for (expectation.args) |arg| try self.scanExpr(from, arg, locals, parameter_count);
+                try self.scanExpr(from, expectation.next, locals, parameter_count);
+            },
             .choose => |alternatives| for (alternatives) |alternative| try self.scanExpr(from, alternative, locals, parameter_count),
             .match_expr => |match| {
                 try self.scanExpr(from, match.value, locals, parameter_count);

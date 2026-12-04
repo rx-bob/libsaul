@@ -154,6 +154,14 @@ const Checker = struct {
                 if (!self.sameType(then_type, else_type)) try self.typeMismatch(span, then_type, else_type, "if branches");
                 break :blk then_type;
             },
+            .expect_effect => |expectation| blk: {
+                const params = self.module.signatures.items[@backingInt(expectation.effect.function)].params[1..];
+                if (params.len != expectation.args.len) try self.errorAt(span, "wrong number of expected effect arguments", .{});
+                for (expectation.args, 0..) |arg, i| {
+                    _ = try self.infer(arg, locals, type_parameter_count, if (i < params.len) params[i].ty else null);
+                }
+                break :blk try self.infer(expectation.next, locals, type_parameter_count, expected);
+            },
             .choose => |alternatives| blk: {
                 var result = expected;
                 for (alternatives) |alternative| {

@@ -329,6 +329,7 @@ static void effect_replay_test(void) {
         "  init()\n"
         "  action query()\n"
         "  action query_rejected()\n"
+        "  monitor query requires provider_query\n"
         "  env action advance_day()\n"
         "  env action fill_account()\n"
         "  env action external_query(account: Nat, topic: Nat)\n"
@@ -341,6 +342,7 @@ static void effect_replay_test(void) {
         "    StepResult.accepted(Provider.new(reads: 0))\n"
         "  end\n"
         "  on query() do\n"
+        "    expect provider_query(1, 1)\n"
         "    self.with(reads: self.reads + 1)\n"
         "  end\n"
         "  on query_rejected() do\n"
@@ -421,6 +423,16 @@ static void effect_replay_test(void) {
                     "\"kind\":\"matched\"");
     expect_and_free(saul_replay_world_read(replay, input("ttl")), "\"value\":0");
     saul_replay_free(replay);
+    SaulReplay *missing = saul_replay_start(bundle, input("Provider"));
+    assert(missing);
+    expect_and_free(saul_replay_begin_init(missing, input("[]")), "\"ok\":true");
+    expect_and_free(saul_replay_finish_init(missing, input("{\"status\":\"accepted\",\"state\":{\"reads\":0}}")),
+                    "\"kind\":\"matched\"");
+    expect_and_free(saul_replay_begin_action(missing, query), "\"ok\":true");
+    expect_and_free(saul_replay_world_read(missing, input("ttl")), "\"value\":7");
+    expect_and_free(saul_replay_finish_action(missing, input("{\"status\":\"accepted\",\"state\":{\"reads\":1}}")),
+                    "\"kind\":\"effect_missing\",\"action\":\"query\",\"field_path\":[\"effects\",\"provider_query\"],\"expected\":[1,1]");
+    saul_replay_free(missing);
     saul_bundle_free(bundle);
 }
 
