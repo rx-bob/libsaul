@@ -1,0 +1,102 @@
+#include "libsaul.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static SaulBytes input(const char *text) {
+    return (SaulBytes){ (const uint8_t *)text, strlen(text) };
+}
+
+static bool contains(SaulBytes bytes, const char *text) {
+    size_t len = strlen(text);
+    if (!bytes.ptr || bytes.len < len) return false;
+    for (size_t i = 0; i <= bytes.len - len; ++i) {
+        if (memcmp(bytes.ptr + i, text, len) == 0) return true;
+    }
+    return false;
+}
+
+static void expect_and_free(SaulBytes bytes, const char *text) {
+    if (!contains(bytes, text)) {
+        fprintf(stderr, "Expected %s in native response: ", text);
+        if (bytes.ptr) fwrite(bytes.ptr, 1, bytes.len, stderr);
+        fputc('\n', stderr);
+    }
+    assert(contains(bytes, text));
+    saul_bytes_free(bytes);
+}
+
+void saul_c_consumer_test(void) {
+    static const char laws[] =
+        "machine Counter\n"
+        "  field value: Nat\n"
+        "  init(value: Nat)\n"
+        "  action bump()\n"
+        "end\n"
+        "law :reflexive do |n: Nat|\n"
+        "  n == n\n"
+        "end\n";
+    static const char proof[] =
+        "require \"LAWS\"\n"
+        "implement Counter\n"
+        "  def init(value: Nat) : StepResult(Counter)\n"
+        "    StepResult.accepted(Counter.new(value: value))\n"
+        "  end\n"
+        "  on bump() do\n"
+        "    self.with(value: self.value + 1)\n"
+        "  end\n"
+        "end\n"
+        "proof :reflexive do |n|\n"
+        "  refl\n"
+        "end\n";
+    SaulBundle *bundle = saul_bundle_compile(input("LAWS"), input(laws), input("PROOF"), input(proof));
+    assert(bundle);
+    expect_and_free(saul_bundle_verify(bundle), "\"ok\":true");
+    SaulBytes machine = input("Counter");
+    expect_and_free(saul_machine_init(bundle, machine, input("[1]")), "\"value\":1");
+    expect_and_free(saul_machine_step(bundle, machine, input("{\"value\":1}"),
+        input("{\"name\":\"bump\",\"args\":[]}")), "\"value\":2");
+    expect_and_free(saul_machine_generate_traces(bundle, machine, 42, 4, 8), "\"traces\"");
+    expect_and_free(saul_machine_init(bundle, machine, input("[oops]")), "error");
+    expect_and_free(saul_machine_generate_traces(bundle, input("Unknown"), 0, 0, 0), "error");
+    expect_and_free(saul_machine_init(bundle, input(""), input("[]")), "error");
+    expect_and_free(saul_machine_step(bundle, machine, input("not-json"), input("{}")), "error");
+    expect_and_free(saul_machine_init(bundle, (SaulBytes){NULL, 1}, input("[]")), "InvalidBytes");
+    expect_and_free(saul_machine_step(NULL, machine, input("{}"), input("{}")), "InvalidBundle");
+    expect_and_free(saul_machine_generate_traces(bundle, (SaulBytes){NULL, 1}, 0, 0, 0), "InvalidBytes");
+
+    assert(saul_shrinker_start(NULL, machine, input("{}")) == NULL);
+    expect_and_free(saul_shrinker_next(NULL), "InvalidShrinker");
+    expect_and_free(saul_shrinker_best(NULL), "InvalidShrinker");
+    saul_shrinker_report(NULL, false);
+    saul_shrinker_free(NULL);
+
+    SaulShrinker *shrinker = saul_shrinker_start(bundle, machine, input(
+        "{\"init_args\":[1],\"init_result\":{\"status\":\"accepted\",\"state\":{\"value\":1}},"
+        "\"steps\":[{\"action\":{\"name\":\"bump\",\"args\":[]},"
+        "\"expected\":{\"status\":\"accepted\",\"state\":{\"value\":2}}}]}"));
+    assert(shrinker);
+    for (size_t attempt = 0;; ++attempt) {
+        assert(attempt < 256);
+        SaulBytes next = saul_shrinker_next(shrinker);
+        if (!next.ptr) {
+            assert(next.len == 0);
+            saul_bytes_free(next);
+            break;
+        }
+        saul_bytes_free(next);
+        saul_shrinker_report(shrinker, false);
+    }
+    expect_and_free(saul_shrinker_best(shrinker), "\"name\":\"bump\"");
+    saul_shrinker_free(shrinker);
+    saul_bundle_free(bundle);
+
+    SaulBytes empty = {0};
+    SaulBundle *bad = saul_bundle_compile(input("malformed.saul"), input("law ???"), empty, empty);
+    assert(bad);
+    expect_and_free(saul_bundle_verify(bad), "\"ok\":false");
+    expect_and_free(saul_machine_init(bad, machine, input("[]")), "UnverifiedBundle");
+    saul_bundle_free(bad);
+    expect_and_free(saul_bundle_verify(NULL), "InvalidBundle");
+    saul_bytes_free(empty);
+}

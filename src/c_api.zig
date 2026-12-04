@@ -1,0 +1,195 @@
+const std = @import("std");
+const Bundle = @import("frontend/bundle.zig").Bundle;
+const codec = @import("conformance/json_codec.zig");
+const generator = @import("conformance/generator.zig");
+const ShrinkSession = @import("conformance/shrinker.zig").ShrinkSession;
+const render = @import("cli/render_json.zig");
+const verify = @import("verification.zig");
+
+const allocator = std.heap.smp_allocator;
+
+pub const SaulBytes = extern struct {
+    ptr: ?[*]const u8,
+    len: usize,
+
+    fn from(bytes: []const u8) SaulBytes {
+        return .{ .ptr = bytes.ptr, .len = bytes.len };
+    }
+
+    fn slice(self: SaulBytes) ?[]const u8 {
+        if (self.ptr) |ptr| return ptr[0..self.len];
+        if (self.len == 0) return "";
+        return null;
+    }
+};
+const empty_bytes: SaulBytes = .{ .ptr = null, .len = 0 };
+
+const SaulBundle = struct {
+    bundle: Bundle,
+    lock: std.atomic.Mutex = .unlocked,
+    refs: std.atomic.Value(usize) = .init(1),
+    verified: ?bool = null,
+
+    fn acquire(self: *SaulBundle) void {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    fn ensureVerified(self: *SaulBundle) !bool {
+        if (self.verified) |ok| return ok;
+        const ok = try verify.run(&self.bundle, std.Io.Threaded.global_single_threaded.io());
+        self.verified = ok;
+        return ok;
+    }
+};
+const SaulShrinker = struct {
+    owner: *SaulBundle,
+    session: ShrinkSession,
+    failure: ?anyerror = null,
+};
+
+fn owned(slice: []const u8) SaulBytes {
+    if (slice.len == 0) return empty_bytes;
+    return SaulBytes.from(allocator.dupe(u8, slice) catch return empty_bytes);
+}
+
+fn diagnostic(err: anyerror) SaulBytes {
+    const message = std.fmt.allocPrint(allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)}) catch return empty_bytes;
+    return SaulBytes.from(message);
+}
+
+export fn saul_bundle_compile(laws_name: SaulBytes, laws_source: SaulBytes, proof_name: SaulBytes, proof_source: SaulBytes) callconv(.c) ?*SaulBundle {
+    const name = laws_name.slice() orelse return null;
+    const source = laws_source.slice() orelse return null;
+    const companion_name = proof_name.slice() orelse return null;
+    const companion_source = proof_source.slice() orelse return null;
+    const handle = allocator.create(SaulBundle) catch return null;
+    const bundle = Bundle.compile(
+        allocator,
+        if (std.unicode.utf8ValidateSlice(name)) name else "LAWS",
+        source,
+        if (proof_source.ptr != null) if (std.unicode.utf8ValidateSlice(companion_name)) companion_name else "PROOF" else null,
+        if (proof_source.ptr != null) companion_source else null,
+    ) catch {
+        allocator.destroy(handle);
+        return null;
+    };
+    handle.* = .{ .bundle = bundle };
+    return handle;
+}
+
+export fn saul_bundle_verify(bundle_ptr: ?*SaulBundle) callconv(.c) SaulBytes {
+    const handle = bundle_ptr orelse return diagnostic(error.InvalidBundle);
+    handle.acquire();
+    defer handle.lock.unlock();
+    _ = handle.ensureVerified() catch |err| return diagnostic(err);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    render.render(&out.writer, handle.bundle.sources, handle.bundle.diagnostics.slice()) catch |err| return diagnostic(err);
+    return SaulBytes.from(out.toOwnedSlice() catch |err| return diagnostic(err));
+}
+
+export fn saul_machine_init(bundle_ptr: ?*SaulBundle, machine_name: SaulBytes, args_json: SaulBytes) callconv(.c) SaulBytes {
+    const handle = bundle_ptr orelse return diagnostic(error.InvalidBundle);
+    const name = machine_name.slice() orelse return diagnostic(error.InvalidBytes);
+    const args = args_json.slice() orelse return diagnostic(error.InvalidBytes);
+    handle.acquire();
+    defer handle.lock.unlock();
+    if (!(handle.ensureVerified() catch |err| return diagnostic(err))) return diagnostic(error.UnverifiedBundle);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    codec.evalMachineInitJson(&handle.bundle.module, scratch.allocator(), name, args, &out.writer) catch |err| return diagnostic(err);
+    return SaulBytes.from(out.toOwnedSlice() catch |err| return diagnostic(err));
+}
+
+export fn saul_machine_step(bundle_ptr: ?*SaulBundle, machine_name: SaulBytes, state_json: SaulBytes, action_json: SaulBytes) callconv(.c) SaulBytes {
+    const handle = bundle_ptr orelse return diagnostic(error.InvalidBundle);
+    const name = machine_name.slice() orelse return diagnostic(error.InvalidBytes);
+    const state = state_json.slice() orelse return diagnostic(error.InvalidBytes);
+    const action = action_json.slice() orelse return diagnostic(error.InvalidBytes);
+    handle.acquire();
+    defer handle.lock.unlock();
+    if (!(handle.ensureVerified() catch |err| return diagnostic(err))) return diagnostic(error.UnverifiedBundle);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    codec.evalMachineStepJson(&handle.bundle.module, scratch.allocator(), name, state, action, &out.writer) catch |err| return diagnostic(err);
+    return SaulBytes.from(out.toOwnedSlice() catch |err| return diagnostic(err));
+}
+
+export fn saul_machine_generate_traces(bundle_ptr: ?*SaulBundle, machine_name: SaulBytes, seed: u64, count: u32, max_steps: u32) callconv(.c) SaulBytes {
+    const handle = bundle_ptr orelse return diagnostic(error.InvalidBundle);
+    const name = machine_name.slice() orelse return diagnostic(error.InvalidBytes);
+    handle.acquire();
+    defer handle.lock.unlock();
+    if (!(handle.ensureVerified() catch |err| return diagnostic(err))) return diagnostic(error.UnverifiedBundle);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    generator.generateTraces(&handle.bundle.module, allocator, name, seed, count, max_steps, &out.writer) catch |err| return diagnostic(err);
+    return SaulBytes.from(out.toOwnedSlice() catch |err| return diagnostic(err));
+}
+
+export fn saul_shrinker_start(bundle_ptr: ?*SaulBundle, machine_name: SaulBytes, failing_trace_json: SaulBytes) callconv(.c) ?*SaulShrinker {
+    const handle = bundle_ptr orelse return null;
+    const name = machine_name.slice() orelse return null;
+    const failing_trace = failing_trace_json.slice() orelse return null;
+    handle.acquire();
+    defer handle.lock.unlock();
+    if (!(handle.ensureVerified() catch return null)) return null;
+    const shrinker = allocator.create(SaulShrinker) catch return null;
+    const session = ShrinkSession.start(&handle.bundle.module, allocator, name, failing_trace) catch {
+        allocator.destroy(shrinker);
+        return null;
+    };
+    _ = handle.refs.fetchAdd(1, .monotonic);
+    shrinker.* = .{ .owner = handle, .session = session };
+    return shrinker;
+}
+
+export fn saul_shrinker_next(shrinker_ptr: ?*SaulShrinker) callconv(.c) SaulBytes {
+    const shrinker = shrinker_ptr orelse return diagnostic(error.InvalidShrinker);
+    shrinker.owner.acquire();
+    defer shrinker.owner.lock.unlock();
+    if (shrinker.failure) |failure| return diagnostic(failure);
+    const candidate = shrinker.session.next() catch |err| return diagnostic(err);
+    return if (candidate) |bytes| owned(bytes) else empty_bytes;
+}
+
+export fn saul_shrinker_report(shrinker_ptr: ?*SaulShrinker, still_failing: bool) callconv(.c) void {
+    const shrinker = shrinker_ptr orelse return;
+    shrinker.owner.acquire();
+    defer shrinker.owner.lock.unlock();
+    shrinker.session.report(still_failing) catch |err| {
+        shrinker.failure = err;
+    };
+}
+
+export fn saul_shrinker_best(shrinker_ptr: ?*SaulShrinker) callconv(.c) SaulBytes {
+    const shrinker = shrinker_ptr orelse return diagnostic(error.InvalidShrinker);
+    shrinker.owner.acquire();
+    defer shrinker.owner.lock.unlock();
+    return owned(shrinker.session.best());
+}
+
+export fn saul_shrinker_free(shrinker_ptr: ?*SaulShrinker) callconv(.c) void {
+    const shrinker = shrinker_ptr orelse return;
+    const owner = shrinker.owner;
+    shrinker.session.deinit();
+    allocator.destroy(shrinker);
+    saul_bundle_free(owner);
+}
+
+export fn saul_bytes_free(bytes: SaulBytes) callconv(.c) void {
+    if (bytes.len == 0) return;
+    if (bytes.slice()) |slice| allocator.free(slice);
+}
+
+export fn saul_bundle_free(bundle_ptr: ?*SaulBundle) callconv(.c) void {
+    const handle = bundle_ptr orelse return;
+    if (handle.refs.fetchSub(1, .acq_rel) == 1) {
+        handle.bundle.deinit();
+        allocator.destroy(handle);
+    }
+}
