@@ -13,6 +13,8 @@ pub const frontend = struct {
     pub const lexer = @import("frontend/lexer.zig");
     pub const parser = @import("frontend/parser.zig");
     pub const token = @import("frontend/token.zig");
+    pub const desugar = @import("frontend/desugar.zig");
+    pub const bundle = @import("frontend/bundle.zig");
 };
 
 test {

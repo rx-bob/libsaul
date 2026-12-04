@@ -70,12 +70,20 @@ const Checker = struct {
     }
 
     fn checkLaw(self: *Checker, law: core.LawDecl) std.mem.Allocator.Error!void {
+        try self.checkObligation(.{ .binders = law.binders, .proposition = law.proposition }, law.span);
+        if (law.invariant) |invariant| {
+            try self.checkObligation(invariant.init, law.span);
+            try self.checkObligation(invariant.step, law.span);
+        }
+    }
+
+    fn checkObligation(self: *Checker, goal: core.Obligation, span: ?@import("../ir/span.zig").Span) std.mem.Allocator.Error!void {
         var locals: std.ArrayList(Binding) = .empty;
-        for (law.binders) |param| {
-            try self.checkType(param.ty, 0, law.span);
+        for (goal.binders) |param| {
+            try self.checkType(param.ty, 0, span);
             try locals.append(self.allocator, .{ .name = param.name, .ty = param.ty });
         }
-        try self.checkProp(law.proposition, &locals, 0);
+        try self.checkProp(goal.proposition, &locals, 0);
     }
 
     fn checkType(self: *Checker, ty: TypeId, parameter_count: usize, span: ?@import("../ir/span.zig").Span) std.mem.Allocator.Error!void {
@@ -450,6 +458,15 @@ const Checker = struct {
             for (rows) |row| if (row.len == 0) return true;
             return false;
         }
+        for (rows) |row| {
+            if (row.len != types.len) continue;
+            var covers_all = true;
+            for (row) |pattern| if (!isIrrefutable(pattern)) {
+                covers_all = false;
+                break;
+            };
+            if (covers_all) return true;
+        }
         if (depth > 128) return false;
         const type_index = @backingInt(types[0]);
         if (type_index >= self.module.types.items.len) return false;
@@ -490,6 +507,13 @@ const Checker = struct {
             if (!try self.isExhaustive(next_types.items, specialized.items, depth + 1)) return false;
         }
         return true;
+    }
+
+    fn isIrrefutable(pattern: core.Pattern) bool {
+        return switch (pattern) {
+            .wildcard, .bind => true,
+            .constructor => false,
+        };
     }
 
     fn isExhaustiveOnInfiniteType(self: *Checker, rest_types: []const TypeId, rows: []const []const core.Pattern, depth: usize) std.mem.Allocator.Error!bool {

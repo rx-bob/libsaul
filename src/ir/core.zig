@@ -30,8 +30,31 @@ pub const TypeDecl = struct {
 pub const Param = struct { name: SymId, ty: TypeId };
 pub const FnSig = struct { name: SymId, params: []const Param, result: TypeId, type_params: []const TypeParam = &.{}, role: Role, span: ?Span = null };
 pub const FnDef = struct { sig: FnId, body: ?ExprId, role: Role, span: ?Span = null };
-pub const LawDecl = struct { name: SymId, binders: []const Param, proposition: PropId, role: Role, span: ?Span = null };
-pub const ProofDecl = struct { name: SymId, body: ?ProofId = null, init_body: ?ProofId = null, step_body: ?ProofId = null, role: Role, span: ?Span = null };
+pub const Obligation = struct { binders: []const Param, proposition: PropId };
+pub const Invariant = struct {
+    init: Obligation,
+    step: Obligation,
+    preservation_hypothesis: PropId,
+};
+pub const LawDecl = struct {
+    name: SymId,
+    binders: []const Param,
+    proposition: PropId,
+    invariant: ?Invariant = null,
+    role: Role,
+    span: ?Span = null,
+};
+pub const ProofDecl = struct {
+    name: SymId,
+    binders: []const Param = &.{},
+    body: ?ProofId = null,
+    init_body: ?ProofId = null,
+    step_body: ?ProofId = null,
+    init_binders: []const SymId = &.{},
+    step_binders: []const SymId = &.{},
+    role: Role,
+    span: ?Span = null,
+};
 pub const MachineMetadata = struct { name: SymId, state_type: TypeId, action_type: TypeId, init_fn: FnId, step_fn: FnId };
 
 pub const Expr = union(enum) {
@@ -71,7 +94,7 @@ pub const Proof = union(enum) {
     rewrite: struct { law: SymId, args: []const ExprId = &.{}, reverse: bool = false },
     cases: struct { value: ExprId, branches: []const ProofBranch },
     induct: struct { value: ExprId, branches: []const ProofBranch },
-    have: struct { proposition: PropId, proof: ProofId, next: ProofId },
+    have: struct { name: SymId, proposition: PropId, proof: ProofId, next: ProofId },
     split_if: struct { branches: []const ProofId },
 };
 pub const ProofBranch = struct { constructor: SymId, binders: []const SymId = &.{}, proof: ProofId };

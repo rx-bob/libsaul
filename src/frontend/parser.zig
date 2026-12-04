@@ -74,8 +74,14 @@ pub const Parser = struct {
 
     fn parseRequire(self: *Parser) !NodeId {
         const start = self.advance();
-        if (self.current.kind != .string) try self.errorAt(self.current.span, "expected quoted require path") else _ = self.advance();
-        return self.node(.require_decl, self.join(start.span, self.previousSpan()), "", self.sourceSlice(start.span.end, self.previousSpan().end), &.{});
+        var path: []const u8 = "";
+        if (self.current.kind != .string) {
+            try self.errorAt(self.current.span, "expected quoted require path");
+        } else {
+            const string = self.advance();
+            path = if (string.lexeme.len >= 2) string.lexeme[1 .. string.lexeme.len - 1] else "";
+        }
+        return self.node(.require_decl, self.join(start.span, self.previousSpan()), "", path, &.{});
     }
 
     fn parseTypeDecl(self: *Parser) !NodeId {
@@ -181,6 +187,7 @@ pub const Parser = struct {
         self.skipSeparators();
         var kids: std.ArrayListUnmanaged(NodeId) = .empty;
         while (self.current.kind != .kw_end and self.current.kind != .eof) {
+            const before = self.current.span.start;
             const item = switch (self.current.kind) {
                 .kw_field => blk: {
                     _ = self.advance();
@@ -189,12 +196,14 @@ pub const Parser = struct {
                 .kw_init => self.parseHeader() catch null,
                 .kw_action => self.parseActionHeader() catch null,
                 .kw_def => self.parseDef() catch null,
+                .kw_law => self.parseLawOrProof(false) catch null,
                 .kw_invariant => self.parseInvariant() catch null,
                 else => null,
             };
             if (item) |parsed_node| try kids.append(self.allocator, parsed_node) else {
-                try self.errorAt(self.current.span, "expected machine field, init, action, def, or invariant");
+                try self.errorAt(self.current.span, "expected machine field, init, action, def, law, or invariant");
                 self.recoverBlock();
+                if (self.current.span.start == before) break;
             }
             self.skipSeparators();
         }
@@ -240,6 +249,7 @@ pub const Parser = struct {
         self.skipSeparators();
         var kids: std.ArrayListUnmanaged(NodeId) = .empty;
         while (self.current.kind != .kw_end and self.current.kind != .eof) {
+            const before = self.current.span.start;
             const item = switch (self.current.kind) {
                 .kw_def => self.parseDef() catch null,
                 .kw_on => self.parseOn() catch null,
@@ -248,6 +258,7 @@ pub const Parser = struct {
             if (item) |parsed_node| try kids.append(self.allocator, parsed_node) else {
                 try self.errorAt(self.current.span, "expected def or on implementation");
                 self.recoverBlock();
+                if (self.current.span.start == before) break;
             }
             self.skipSeparators();
         }
@@ -374,7 +385,11 @@ pub const Parser = struct {
                     lhs = try self.node(kind, self.join(base.span, self.previousSpan()), member.lexeme, "", try self.prepend(lhs, args));
                 } else {
                     const base = self.ast.get(lhs);
-                    lhs = try self.node(.field_get, self.join(base.span, member.span), member.lexeme, "", &.{lhs});
+                    if (std.mem.endsWith(u8, member.lexeme, "?")) {
+                        lhs = try self.node(.method_call, self.join(base.span, member.span), member.lexeme, "", &.{lhs});
+                    } else {
+                        lhs = try self.node(.field_get, self.join(base.span, member.span), member.lexeme, "", &.{lhs});
+                    }
                 }
                 continue;
             }
@@ -559,9 +574,15 @@ pub const Parser = struct {
     fn parseRewrite(self: *Parser) !NodeId {
         const start = self.advance();
         const lemma = try self.expectIdentifier("expected rewrite lemma");
+        var lemma_name = lemma.lexeme;
+        while (self.current.kind == .dot) {
+            _ = self.advance();
+            const member = try self.expectIdentifier("expected qualified lemma component");
+            lemma_name = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ lemma_name, member.lexeme });
+        }
         var kids: std.ArrayListUnmanaged(NodeId) = .empty;
         if (self.current.kind == .l_paren) try kids.appendSlice(self.allocator, try self.parseArguments());
-        return self.node(.rewrite, self.join(start.span, self.previousSpan()), lemma.lexeme, "", kids.items);
+        return self.node(.rewrite, self.join(start.span, self.previousSpan()), lemma_name, "", kids.items);
     }
 
     fn parseHave(self: *Parser) !NodeId {
@@ -604,13 +625,18 @@ pub const Parser = struct {
     fn parseForall(self: *Parser) !NodeId {
         const start = self.advance();
         var binders: std.ArrayListUnmanaged(NodeId) = .empty;
+        var body_separator_consumed = false;
         while (self.current.kind == .identifier) {
             try binders.append(self.allocator, try self.parseParam("expected forall binder"));
             if (self.current.kind != .comma) break;
             _ = self.advance();
-            if (self.current.kind != .identifier) break;
+            if (self.current.kind == .identifier and self.lookahead.kind == .colon) continue;
+            body_separator_consumed = true;
+            break;
         }
-        if (self.current.kind == .comma) _ = self.advance() else try self.errorAt(self.current.span, "expected ',' before forall body");
+        if (!body_separator_consumed) {
+            if (self.current.kind == .comma) _ = self.advance() else try self.errorAt(self.current.span, "expected ',' before forall body");
+        }
         const body = try self.parseExpression(0);
         try binders.append(self.allocator, body);
         return self.node(.forall_expr, self.join(start.span, self.ast.get(body).span), "", "", binders.items);
