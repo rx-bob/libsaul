@@ -1,0 +1,20 @@
+record Assignments
+  alpha: Bool
+  beta: Bool
+end
+
+machine ProviderQuotaRouter
+  field primary: Assignments
+  field reverse: Assignments
+  init()
+  action remove()
+  action fallback()
+
+  invariant :alpha_indexes_agree do |router: ProviderQuotaRouter|
+    router.primary.alpha == router.reverse.alpha
+  end
+
+  invariant :beta_indexes_agree do |router: ProviderQuotaRouter|
+    router.primary.beta == router.reverse.beta
+  end
+end

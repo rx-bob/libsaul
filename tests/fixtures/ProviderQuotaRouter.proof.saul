@@ -1,0 +1,48 @@
+require "ProviderQuotaRouter.laws.saul"
+
+implement ProviderQuotaRouter
+  def init() : StepResult(ProviderQuotaRouter)
+    assigned = Assignments.new(alpha: true, beta: true)
+    StepResult.accepted(ProviderQuotaRouter.new(primary: assigned, reverse: assigned))
+  end
+
+  on remove() do
+    primary = Assignments.new(alpha: false, beta: self.primary.beta)
+    reverse = Assignments.new(alpha: false, beta: self.reverse.beta)
+    self.with(primary: primary, reverse: reverse)
+  end
+
+  on fallback() do
+    primary = Assignments.new(alpha: self.primary.alpha, beta: false)
+    reverse = Assignments.new(alpha: self.reverse.alpha, beta: false)
+    reject :out_of_quota, self.with(primary: primary, reverse: reverse)
+  end
+end
+
+proof :alpha_indexes_agree do
+  init do
+    qed
+  end
+  step do |router, act, ih|
+    case act
+    when ProviderQuotaRouterAction.remove
+      qed
+    when ProviderQuotaRouterAction.fallback
+      qed
+    end
+  end
+end
+
+proof :beta_indexes_agree do
+  init do
+    qed
+  end
+  step do |router, act, ih|
+    case act
+    when ProviderQuotaRouterAction.remove
+      qed
+    when ProviderQuotaRouterAction.fallback
+      qed
+    end
+  end
+end
