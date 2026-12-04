@@ -573,13 +573,8 @@ pub const Desugarer = struct {
 
     fn resolveType(self: *Desugarer, id: NodeId, params: ?*std.StringHashMap(core.TypeId)) anyerror!core.TypeId {
         const node = self.ast.get(id);
-        if (params) |locals| if (locals.get(node.name)) |ty| return ty;
-        if (self.types.get(node.name)) |ty| return ty;
-        for (self.module.types.items, 0..) |ty, index| {
-            if (std.mem.eql(u8, self.module.interner.get(ty.name), node.name) and ty.kind != .application) return @fromBackingInt(@intCast(index));
-        }
-        const symbol = try self.module.intern(node.name);
         if (node.kind == .type_apply) {
+            const symbol = try self.module.intern(node.name);
             const decl = findTypeDecl(self.module, symbol) orelse {
                 try self.report(node.span, .type_error, "unknown generic type");
                 return @as(core.TypeId, @fromBackingInt(@intCast(0)));
@@ -587,6 +582,11 @@ pub const Desugarer = struct {
             const args = try self.module.allocator().alloc(core.TypeId, self.ast.childIds(id).len);
             for (self.ast.childIds(id), args) |child_id, *arg| arg.* = try self.resolveType(child_id, params);
             return self.module.addTypeWithSpan(.{ .name = symbol, .kind = .application, .decl = decl, .type_args = args }, node.span);
+        }
+        if (params) |locals| if (locals.get(node.name)) |ty| return ty;
+        if (self.types.get(node.name)) |ty| return ty;
+        for (self.module.types.items, 0..) |ty, index| {
+            if (std.mem.eql(u8, self.module.interner.get(ty.name), node.name) and ty.kind != .application) return @fromBackingInt(@intCast(index));
         }
         try self.report(node.span, .type_error, "unknown type");
         return @as(core.TypeId, @fromBackingInt(@intCast(0)));

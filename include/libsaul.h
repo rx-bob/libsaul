@@ -26,6 +26,28 @@ SaulBundle* saul_bundle_compile(
 
 /* Release returned buffers with saul_bytes_free. */
 SaulBytes saul_bundle_verify(SaulBundle* bundle);
+/* Describe a single verified machine as UTF-8 JSON. The returned bytes own
+ * their contents and may outlive bundle. Errors have {"ok":false,"error":"..."}.
+ *
+ * A successful document has ok=true, schema_version={major:1,minor:0}, machine
+ * (the declared name), init (ordered members), state_type and action_type
+ * (type IDs), and types (the reachable type graph). Reject unsupported major
+ * versions and malformed documents. Empty collections are represented by [].
+ *
+ * A member has name and type (an ID). Type IDs are local to the document.
+ * Each type has id and kind with these additional properties:
+ *   scalar       name ("Bool", "Nat", "Int", or "Symbol")
+ *   record       name, parameters (names), fields (ordered members)
+ *   sum          name, parameters (names), constructors (ordered entries with
+ *                declared name and arguments, an ordered member array)
+ *   application  declaration (record/sum ID), type_arguments (ordered IDs)
+ *   parameter    declaration (its declaring record/sum ID), index (zero-based
+ *                in that declaration's parameters array)
+ * The state record's fields are service fields. The action sum's constructors
+ * are actions. A generic declaration describes its open shape and can be
+ * referenced by multiple applications. References may be forward or recursive.
+ */
+SaulBytes saul_machine_describe(SaulBundle* bundle, SaulBytes machine);
 SaulBytes saul_machine_init(SaulBundle* bundle, SaulBytes machine, SaulBytes args_json);
 SaulBytes saul_machine_step(SaulBundle* bundle, SaulBytes machine, SaulBytes state_json, SaulBytes action_json);
 SaulBytes saul_machine_generate_traces(

@@ -93,6 +93,18 @@ export fn saul_bundle_verify(bundle_ptr: ?*SaulBundle) callconv(.c) SaulBytes {
     return SaulBytes.from(out.toOwnedSlice() catch |err| return diagnostic(err));
 }
 
+export fn saul_machine_describe(bundle_ptr: ?*SaulBundle, machine_name: SaulBytes) callconv(.c) SaulBytes {
+    const handle = bundle_ptr orelse return diagnostic(error.InvalidBundle);
+    const name = machine_name.slice() orelse return diagnostic(error.InvalidBytes);
+    handle.acquire();
+    defer handle.lock.unlock();
+    if (!(handle.ensureVerified() catch |err| return diagnostic(err))) return diagnostic(error.UnverifiedBundle);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    codec.describeMachineJson(&handle.bundle.module, allocator, name, &out.writer) catch |err| return diagnostic(err);
+    return SaulBytes.from(out.toOwnedSlice() catch |err| return diagnostic(err));
+}
+
 export fn saul_machine_init(bundle_ptr: ?*SaulBundle, machine_name: SaulBytes, args_json: SaulBytes) callconv(.c) SaulBytes {
     const handle = bundle_ptr orelse return diagnostic(error.InvalidBundle);
     const name = machine_name.slice() orelse return diagnostic(error.InvalidBytes);

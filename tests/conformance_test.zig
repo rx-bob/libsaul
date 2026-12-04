@@ -350,3 +350,154 @@ test "replay reports status and reason divergence separately" {
         try testing.expectError(error.ReplayTerminated, replay.begin(.init, "[1,1]"));
     }
 }
+
+const SchemaMember = struct { name: []const u8, type: usize };
+const SchemaType = struct {
+    id: usize,
+    kind: enum { scalar, record, sum, application, parameter },
+    name: ?[]const u8 = null,
+    parameters: ?[]const []const u8 = null,
+    fields: ?[]const SchemaMember = null,
+    constructors: ?[]const struct { name: []const u8, arguments: []const SchemaMember } = null,
+    declaration: ?usize = null,
+    type_arguments: ?[]const usize = null,
+    index: ?usize = null,
+};
+const MachineDescription = struct {
+    ok: bool,
+    schema_version: struct { major: u32, minor: u32 },
+    machine: []const u8,
+    init: []const SchemaMember,
+    state_type: usize,
+    action_type: usize,
+    types: []const SchemaType,
+
+    fn read(allocator: std.mem.Allocator, json: []const u8) !MachineDescription {
+        const description = try std.json.parseFromSliceLeaky(MachineDescription, allocator, json, .{ .ignore_unknown_fields = true });
+        if (description.schema_version.major != 1) return error.UnsupportedMajorVersion;
+        return description;
+    }
+
+    fn expectReferences(self: MachineDescription) !void {
+        try testing.expect(self.ok);
+        try testing.expectEqual(.record, self.types[self.state_type].kind);
+        try testing.expectEqual(.sum, self.types[self.action_type].kind);
+        try self.expectMembers(self.init);
+        for (self.types, 0..) |ty, index| {
+            try testing.expectEqual(index, ty.id);
+            switch (ty.kind) {
+                .scalar => try testing.expect(ty.name != null),
+                .record => try self.expectMembers(ty.fields.?),
+                .sum => for (ty.constructors.?) |ctor| try self.expectMembers(ctor.arguments),
+                .application, .parameter => {
+                    const decl = try self.resolve(ty.declaration.?);
+                    const params = decl.parameters.?;
+                    if (ty.kind == .application) {
+                        try testing.expectEqual(params.len, ty.type_arguments.?.len);
+                        for (ty.type_arguments.?) |arg| _ = try self.resolve(arg);
+                    } else {
+                        try testing.expect(ty.index.? < params.len);
+                    }
+                },
+            }
+        }
+    }
+
+    fn expectMembers(self: MachineDescription, items: []const SchemaMember) !void {
+        for (items) |item| _ = try self.resolve(item.type);
+    }
+
+    fn resolve(self: MachineDescription, id: usize) !SchemaType {
+        if (id >= self.types.len) return error.UndefinedType;
+        return self.types[id];
+    }
+};
+
+test "Account machine metadata round trips with declared names and types" {
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", laws, "PROOF", proof);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer buffer.deinit();
+    try codec.describeMachineJson(&bundle.module, testing.allocator, "Account", &buffer.writer);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const schema = try MachineDescription.read(arena.allocator(), buffer.written());
+    try schema.expectReferences();
+    try testing.expectEqualStrings("Account", schema.machine);
+    try testing.expectEqual(2, schema.init.len);
+    try testing.expectEqualStrings("initial", schema.init[0].name);
+    try testing.expectEqualStrings("min", schema.init[1].name);
+    try testing.expectEqualStrings("Nat", schema.types[schema.init[0].type].name.?);
+    try testing.expectEqual(schema.init[0].type, schema.init[1].type);
+    const fields = schema.types[schema.state_type].fields.?;
+    try testing.expectEqual(3, fields.len);
+    try testing.expectEqualStrings("min_balance", fields[1].name);
+    try testing.expectEqualStrings("Bool", schema.types[fields[2].type].name.?);
+    const actions = schema.types[schema.action_type].constructors.?;
+    try testing.expectEqual(3, actions.len);
+    try testing.expectEqualStrings("deposit", actions[0].name);
+    try testing.expectEqualStrings("amount", actions[0].arguments[0].name);
+    try testing.expectEqual(schema.init[0].type, actions[0].arguments[0].type);
+    try testing.expectEqual(0, actions[2].arguments.len);
+}
+
+test "metadata shares generic declarations and closes recursive type references" {
+    const generic_laws =
+        \\type Tree(T)
+        \\  leaf(value: T)
+        \\  branch(left: Tree(T), right: Tree(T))
+        \\end
+        \\record Envelope(V)
+        \\  field tree: Tree(V)
+        \\end
+        \\machine Generic
+        \\  init(start: Envelope(Nat))
+        \\  action load(maybe: Option(Envelope(Nat)))
+        \\end
+    ;
+    const generic_proof =
+        \\require "LAWS"
+        \\implement Generic
+        \\  def init(start: Envelope(Nat)) : StepResult(Generic)
+        \\    StepResult.accepted(Generic.new())
+        \\  end
+        \\  on load(maybe: Option(Envelope(Nat))) do
+        \\    self
+        \\  end
+        \\end
+    ;
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", generic_laws, "PROOF", generic_proof);
+    defer bundle.deinit();
+    try expectCompiled(&bundle);
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer buffer.deinit();
+    try codec.describeMachineJson(&bundle.module, testing.allocator, "Generic", &buffer.writer);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const schema = try MachineDescription.read(arena.allocator(), buffer.written());
+    try schema.expectReferences();
+    try testing.expectEqual(0, schema.types[schema.state_type].fields.?.len);
+    const envelope_app = schema.types[schema.init[0].type];
+    const action = schema.types[schema.action_type].constructors.?[0];
+    const option_app = schema.types[action.arguments[0].type];
+    try testing.expectEqual(envelope_app.id, option_app.type_arguments.?[0]);
+    const envelope = schema.types[envelope_app.declaration.?];
+    try testing.expectEqualStrings("Envelope", envelope.name.?);
+    try testing.expectEqualStrings("V", envelope.parameters.?[0]);
+    const tree = schema.types[schema.types[envelope.fields.?[0].type].declaration.?];
+    try testing.expectEqualStrings("Tree", tree.name.?);
+    const branch = tree.constructors.?[1];
+    try testing.expectEqual(branch.arguments[0].type, branch.arguments[1].type);
+    const recursive_app = schema.types[branch.arguments[0].type];
+    try testing.expectEqual(tree.id, recursive_app.declaration.?);
+    const parameter = schema.types[recursive_app.type_arguments.?[0]];
+    try testing.expectEqual(tree.id, parameter.declaration.?);
+    try testing.expectEqual(0, parameter.index.?);
+
+    const incompatible = try std.mem.replaceOwned(u8, arena.allocator(), buffer.written(), "\"major\":1", "\"major\":2");
+    try testing.expectError(error.UnsupportedMajorVersion, MachineDescription.read(arena.allocator(), incompatible));
+    const malformed = try std.mem.replaceOwned(u8, arena.allocator(), buffer.written(), "\"fields\":[]", "\"fields\":{}");
+    try testing.expectError(error.UnexpectedToken, MachineDescription.read(arena.allocator(), malformed));
+}

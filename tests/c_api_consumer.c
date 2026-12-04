@@ -100,7 +100,45 @@ static void replay_account_test(void) {
     saul_replay_free(NULL);
 }
 
+static void test_machine_description(void) {
+    static const char laws[] =
+        "machine Account\n"
+        "  field balance: Nat\n"
+        "  init(initial: Nat, minimum: Nat)\n"
+        "  action deposit(amount: Nat)\n"
+        "end\n";
+    static const char proof[] =
+        "require \"LAWS\"\n"
+        "implement Account\n"
+        "  def init(initial: Nat, minimum: Nat) : StepResult(Account)\n"
+        "    guard initial >= minimum, :below_minimum\n"
+        "    StepResult.accepted(Account.new(balance: initial))\n"
+        "  end\n"
+        "  on deposit(amount: Nat) do\n"
+        "    self.with(balance: self.balance + amount)\n"
+        "  end\n"
+        "end\n";
+    SaulBundle *bundle = saul_bundle_compile(input("LAWS"), input(laws), input("PROOF"), input(proof));
+    assert(bundle);
+    SaulBytes first = saul_machine_describe(bundle, input("Account"));
+    SaulBytes second = saul_machine_describe(bundle, input("Account"));
+    expect_and_free(saul_machine_describe(bundle, input("Missing")), "\"error\":\"UnknownMachine\"");
+    expect_and_free(saul_machine_describe(bundle, (SaulBytes){NULL, 1}), "\"error\":\"InvalidBytes\"");
+    saul_bundle_free(bundle);
+    assert(first.ptr && second.ptr && first.len == second.len);
+    assert(memcmp(first.ptr, second.ptr, first.len) == 0);
+    assert(contains(first, "\"schema_version\":{\"major\":1,\"minor\":0}"));
+    assert(contains(first, "\"machine\":\"Account\""));
+    assert(contains(first, "\"init\":[{\"name\":\"initial\",\"type\":0},{\"name\":\"minimum\",\"type\":0}]"));
+    assert(contains(first, "\"id\":0,\"kind\":\"scalar\",\"name\":\"Nat\""));
+    assert(contains(first, "\"fields\":[{\"name\":\"balance\",\"type\":0}]"));
+    assert(contains(first, "\"name\":\"deposit\",\"arguments\":[{\"name\":\"amount\",\"type\":0}]"));
+    saul_bytes_free(first);
+    saul_bytes_free(second);
+}
+
 void saul_c_consumer_test(void) {
+    test_machine_description();
     replay_account_test();
     static const char laws[] =
         "machine Counter\n"

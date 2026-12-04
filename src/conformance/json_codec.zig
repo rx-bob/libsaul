@@ -16,6 +16,135 @@ pub fn machine(module: *const ir.CoreModule, name: []const u8) Error!ir.MachineM
     return error.UnknownMachine;
 }
 
+const SchemaMember = struct { name: []const u8, type: usize };
+const SchemaConstructor = struct { name: []const u8, arguments: []const SchemaMember };
+const SchemaType = struct {
+    id: usize,
+    kind: enum { scalar, record, sum, application, parameter },
+    name: ?[]const u8 = null,
+    parameters: ?[]const []const u8 = null,
+    fields: ?[]const SchemaMember = null,
+    constructors: ?[]const SchemaConstructor = null,
+    declaration: ?usize = null,
+    type_arguments: ?[]const usize = null,
+    index: ?u16 = null,
+};
+
+const MachineSchema = struct {
+    allocator: std.mem.Allocator,
+    module: *const ir.CoreModule,
+    types: std.ArrayList(SchemaType) = .empty,
+    declarations: std.AutoArrayHashMapUnmanaged(u32, usize) = .empty,
+
+    fn declaration(self: *MachineSchema, decl: u32) Error!usize {
+        if (self.declarations.get(decl)) |id| return id;
+        const definition = self.module.type_decls.items[decl];
+        const id = self.types.items.len;
+        try self.types.append(self.allocator, .{
+            .id = id,
+            .kind = switch (definition.kind) {
+                .record => .record,
+                .sum => .sum,
+                else => return error.InvalidValue,
+            },
+            .name = self.module.interner.get(definition.name),
+        });
+        try self.declarations.put(self.allocator, decl, id);
+        return id;
+    }
+
+    fn typeRef(self: *MachineSchema, ty: ir.TypeId, owner: ?usize) Error!usize {
+        const node = self.module.types.items[@backingInt(ty)];
+        const next_id = self.types.items.len;
+        const entry: SchemaType = switch (node.kind) {
+            .record, .sum => return self.declaration(node.decl orelse return error.InvalidValue),
+            .builtin => .{ .id = next_id, .kind = .scalar, .name = self.module.interner.get(node.name) },
+            .parameter => .{
+                .id = next_id,
+                .kind = .parameter,
+                .declaration = owner orelse return error.InvalidValue,
+                .index = node.param_index orelse return error.InvalidValue,
+            },
+            .application => entry: {
+                const decl = try self.declaration(node.decl orelse return error.InvalidValue);
+                const args = try self.allocator.alloc(usize, node.type_args.len);
+                for (node.type_args, args) |arg, *id| id.* = try self.typeRef(arg, owner);
+                break :entry .{
+                    .id = self.types.items.len,
+                    .kind = .application,
+                    .declaration = decl,
+                    .type_arguments = args,
+                };
+            },
+        };
+        for (self.types.items) |existing| {
+            if (existing.kind != entry.kind or existing.declaration != entry.declaration or existing.index != entry.index) continue;
+            if (!std.mem.eql(u8, existing.name orelse "", entry.name orelse "")) continue;
+            if (!std.mem.eql(usize, existing.type_arguments orelse &.{}, entry.type_arguments orelse &.{})) continue;
+            if (entry.type_arguments) |args| self.allocator.free(args);
+            return existing.id;
+        }
+        try self.types.append(self.allocator, entry);
+        return entry.id;
+    }
+
+    fn members(self: *MachineSchema, items: anytype, owner: ?usize) Error![]const SchemaMember {
+        const result = try self.allocator.alloc(SchemaMember, items.len);
+        for (items, result) |item, *member| {
+            member.* = .{ .name = self.module.interner.get(item.name), .type = try self.typeRef(item.ty, owner) };
+        }
+        return result;
+    }
+
+    fn completeDeclarations(self: *MachineSchema) Error!void {
+        var index: usize = 0;
+        while (index < self.declarations.count()) : (index += 1) {
+            const decl = self.module.type_decls.items[self.declarations.keys()[index]];
+            const id = self.declarations.values()[index];
+            const params = try self.allocator.alloc([]const u8, decl.params.len);
+            for (decl.params, params) |param, *name| name.* = self.module.interner.get(param.name);
+            self.types.items[id].parameters = params;
+            switch (decl.kind) {
+                .record => {
+                    const fields = try self.members(decl.fields, id);
+                    self.types.items[id].fields = fields;
+                },
+                .sum => {
+                    const constructors = try self.allocator.alloc(SchemaConstructor, decl.constructors.len);
+                    for (decl.constructors, constructors) |ctor, *dest| {
+                        dest.* = .{
+                            .name = shortName(self.module.interner.get(ctor.name)),
+                            .arguments = try self.members(ctor.fields, id),
+                        };
+                    }
+                    self.types.items[id].constructors = constructors;
+                },
+                else => unreachable,
+            }
+        }
+    }
+};
+
+pub fn describeMachineJson(module: *const ir.CoreModule, allocator: std.mem.Allocator, name: []const u8, writer: *std.Io.Writer) Error!void {
+    const info = try machine(module, name);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var schema = MachineSchema{ .allocator = arena.allocator(), .module = module };
+    const init = try schema.members(module.signatures.items[@backingInt(info.init_fn)].params, null);
+    const state_id = try schema.typeRef(info.state_type, null);
+    const action_id = try schema.typeRef(info.action_type, null);
+    try schema.completeDeclarations();
+    std.json.Stringify.value(.{
+        .ok = true,
+        .schema_version = .{ .major = @as(u32, 1), .minor = @as(u32, 0) },
+        .machine = module.interner.get(info.name),
+        .init = init,
+        .state_type = state_id,
+        .action_type = action_id,
+        .types = schema.types.items,
+    }, .{ .emit_null_optional_fields = false }, writer) catch return error.WriteFailed;
+}
+
 pub fn shortName(name: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| name[dot + 1 ..] else name;
 }
