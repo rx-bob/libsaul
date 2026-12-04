@@ -8,6 +8,13 @@ pub const ir = struct {
     pub const prelude = @import("ir/prelude.zig");
 };
 
+pub const frontend = struct {
+    pub const ast = @import("frontend/ast.zig");
+    pub const lexer = @import("frontend/lexer.zig");
+    pub const parser = @import("frontend/parser.zig");
+    pub const token = @import("frontend/token.zig");
+};
+
 test {
     std.testing.refAllDecls(@This());
 }
