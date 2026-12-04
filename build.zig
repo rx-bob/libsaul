@@ -73,4 +73,14 @@ pub fn build(b: *std.Build) void {
     });
     consumer_module.linkLibrary(static);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = consumer_module })).step);
+
+    const cli_options = b.addOptions();
+    cli_options.addOptionPath("saul_path", saul.getEmittedBin());
+    const cli_module = b.createModule(.{
+        .root_source_file = b.path("tests/cli_e2e_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cli_module.addOptions("cli_options", cli_options);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cli_module })).step);
 }

@@ -37,6 +37,7 @@ pub const conformance = struct {
 pub const verify = @import("verification.zig").run;
 
 test {
+    _ = @import("cli/args.zig");
     _ = kernel.typecheck;
     _ = kernel.trust;
     _ = kernel.termination;
