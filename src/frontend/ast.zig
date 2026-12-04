@@ -18,6 +18,7 @@ pub const Kind = enum {
     proof_decl,
     machine_decl,
     action_decl,
+    effect_decl,
     invariant_decl,
     implement_decl,
     on_decl,

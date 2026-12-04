@@ -318,7 +318,112 @@ static void world_replay_test(void) {
     saul_bundle_free(bundle);
 }
 
+static void effect_replay_test(void) {
+    static const char laws[] =
+        "machine Provider\n"
+        "  field reads: Nat\n"
+        "  world ttl: Nat\n"
+        "  world other: Nat\n"
+        "  init()\n"
+        "  action query()\n"
+        "  action query_rejected()\n"
+        "  env action advance_day()\n"
+        "  env action fill_account()\n"
+        "  env action external_query(account: Nat, topic: Nat)\n"
+        "  effect provider_query(account: Nat, topic: Nat): Result(Nat, Symbol)\n"
+        "end\n";
+    static const char proof[] =
+        "require \"LAWS\"\n"
+        "implement Provider\n"
+        "  def init() : StepResult(Provider)\n"
+        "    StepResult.accepted(Provider.new(reads: 0))\n"
+        "  end\n"
+        "  on query() do\n"
+        "    self.with(reads: self.reads + 1)\n"
+        "  end\n"
+        "  on query_rejected() do\n"
+        "    reject :declined\n"
+        "  end\n"
+        "end\n"
+        "implement ProviderWorld\n"
+        "  def init() : StepResult(ProviderWorld)\n"
+        "    StepResult.accepted(ProviderWorld.new(ttl: 7, other: 0))\n"
+        "  end\n"
+        "  on advance_day() do\n"
+        "    self.with(ttl: self.ttl - 1)\n"
+        "  end\n"
+        "  on fill_account() do\n"
+        "    self.with(other: 1)\n"
+        "  end\n"
+        "  on external_query(account: Nat, topic: Nat) do\n"
+        "    self.provider_query(account, topic).world\n"
+        "  end\n"
+        "  def provider_query(self, account: Nat, topic: Nat) : ProviderWorld_provider_query_Effect\n"
+        "    if account != 1 or topic != 1 then\n"
+        "      ProviderWorld_provider_query_Effect.new(world: self, result: Result.err(:unknown_topic))\n"
+        "    elsif self.ttl > 0 then\n"
+        "      ProviderWorld_provider_query_Effect.new(world: self, result: Result.ok(0))\n"
+        "    elsif self.other >= 1 then\n"
+        "      ProviderWorld_provider_query_Effect.new(world: self, result: Result.err(:quota_exceeded))\n"
+        "    else\n"
+        "      ProviderWorld_provider_query_Effect.new(world: self.with(ttl: 7), result: Result.ok(1))\n"
+        "    end\n"
+        "  end\n"
+        "end\n";
+    const SaulBytes advance = input("{\"name\":\"advance_day\",\"args\":[]}");
+    const SaulBytes fill = input("{\"name\":\"fill_account\",\"args\":[]}");
+    const SaulBytes query = input("{\"name\":\"query\",\"args\":[]}");
+    const SaulBytes rejected = input("{\"name\":\"query_rejected\",\"args\":[]}");
+    const SaulBytes effect = input("{\"name\":\"provider_query\",\"args\":[1,1]}");
+    const SaulBytes external = input("{\"name\":\"external_query\",\"args\":[1,1]}");
+    const char *free = "\"$variant\":\"ok\",\"$args\":[0]";
+    const char *consumed = "\"$variant\":\"ok\",\"$args\":[1]";
+    const char *quota = "\"$variant\":\"err\",\"$args\":[{\"$sym\":\"quota_exceeded\"}]";
+    SaulBundle *bundle = saul_bundle_compile(input("LAWS"), input(laws), input("PROOF"), input(proof));
+    assert(bundle);
+    expect_and_free(saul_bundle_verify(bundle), "\"ok\":true");
+    SaulReplay *replay = saul_replay_start(bundle, input("Provider"));
+    assert(replay);
+    expect_and_free(saul_replay_begin_init(replay, input("[]")), "\"ok\":true");
+    expect_and_free(saul_replay_call_effect(replay, effect), "InvalidReplayOrder");
+    expect_and_free(saul_replay_finish_init(replay, input("{\"status\":\"accepted\",\"state\":{\"reads\":0}}")),
+                    "\"kind\":\"matched\"");
+    for (int day = 0; day < 6; ++day) expect_and_free(saul_replay_apply_environment(replay, advance), "\"ok\":true");
+    expect_and_free(saul_replay_call_effect(replay, effect), "InvalidReplayOrder");
+    expect_and_free(saul_replay_world_read(replay, input("ttl")), "\"value\":1");
+    expect_and_free(saul_replay_begin_action(replay, query), "\"ok\":true");
+    expect_and_free(saul_replay_call_effect(replay, effect), free);
+    expect_and_free(saul_replay_finish_action(replay, input("{\"status\":\"accepted\",\"state\":{\"reads\":1}}")),
+                    "\"effects\":[{\"name\":\"provider_query\",\"args\":[1,1]");
+    expect_and_free(saul_replay_apply_environment(replay, advance), "\"ok\":true");
+    expect_and_free(saul_replay_world_read(replay, input("ttl")), "\"value\":0");
+
+    expect_and_free(saul_replay_begin_action(replay, rejected), "\"ok\":true");
+    expect_and_free(saul_replay_call_effect(replay, input("{\"name\":\"provider_query\",\"args\":[false,1]}")), "InvalidValue");
+    expect_and_free(saul_replay_call_effect(replay, effect), consumed);
+    expect_and_free(saul_replay_call_effect(replay, effect), free);
+    SaulBytes verdict = saul_replay_finish_action(replay, input(
+        "{\"status\":\"rejected\",\"reason\":\"declined\",\"state\":{\"reads\":1}}"));
+    assert(contains(verdict, "\"kind\":\"matched\"") && contains(verdict, consumed) && contains(verdict, free));
+    saul_bytes_free(verdict);
+    expect_and_free(saul_replay_world_read(replay, input("ttl")), "\"value\":7");
+
+    for (int day = 0; day < 7; ++day) expect_and_free(saul_replay_apply_environment(replay, advance), "\"ok\":true");
+    expect_and_free(saul_replay_apply_environment(replay, external), "\"ok\":true");
+    expect_and_free(saul_replay_world_read(replay, input("ttl")), "\"value\":7");
+    expect_and_free(saul_replay_apply_environment(replay, fill), "\"ok\":true");
+    for (int day = 0; day < 7; ++day) expect_and_free(saul_replay_apply_environment(replay, advance), "\"ok\":true");
+    expect_and_free(saul_replay_begin_action(replay, query), "\"ok\":true");
+    expect_and_free(saul_replay_call_effect(replay, effect), quota);
+    expect_and_free(saul_replay_finish_action(replay, input("{\"status\":\"accepted\",\"state\":{\"reads\":2}}")),
+                    "\"kind\":\"matched\"");
+    expect_and_free(saul_replay_world_read(replay, input("ttl")), "\"value\":0");
+    saul_replay_free(replay);
+    saul_bundle_free(bundle);
+}
+
 void saul_c_consumer_test(void) {
+    effect_replay_test();
     world_replay_test();
     finite_choice_test();
     test_machine_description();

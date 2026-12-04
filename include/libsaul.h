@@ -105,6 +105,12 @@ SaulBytes saul_replay_finish_action(SaulReplay* replay, SaulBytes observation_js
  */
 SaulBytes saul_replay_world_read(SaulReplay* replay, SaulBytes field);
 SaulBytes saul_replay_apply_environment(SaulReplay* replay, SaulBytes action_json);
+/* Invoke a typed, declared effect during an open service action. The request
+ * is {"name":...,"args":[...]}. A successful call returns ok and result and
+ * commits the successor world once. Finish includes the ordered effects array
+ * (name, args, result) even when the subject later rejects that action.
+ */
+SaulBytes saul_replay_call_effect(SaulReplay* replay, SaulBytes effect_json);
 void saul_replay_free(SaulReplay* replay);
 
 /* A coverage run owns counts for one named, verified machine. Start returns

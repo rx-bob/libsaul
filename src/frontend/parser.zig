@@ -200,6 +200,11 @@ pub const Parser = struct {
                 self.skipSeparators();
                 continue;
             }
+            if (self.current.kind == .identifier and std.mem.eql(u8, self.current.lexeme, "effect")) {
+                try world.append(self.allocator, try self.parseEffect());
+                self.skipSeparators();
+                continue;
+            }
             if (self.current.kind == .identifier and std.mem.eql(u8, self.current.lexeme, "env")) {
                 _ = self.advance();
                 if (self.current.kind != .kw_action) {
@@ -254,6 +259,16 @@ pub const Parser = struct {
         var params: std.ArrayListUnmanaged(NodeId) = .empty;
         if (self.current.kind == .l_paren) try self.parseParams(&params);
         return self.node(.action_decl, self.join(start.span, self.previousSpan()), name.lexeme, "action", params.items);
+    }
+
+    fn parseEffect(self: *Parser) !NodeId {
+        const start = self.advance();
+        const name = try self.expectIdentifier("expected effect name");
+        var kids: std.ArrayListUnmanaged(NodeId) = .empty;
+        try self.parseParams(&kids);
+        _ = try self.expect(.colon, "expected effect result type");
+        try kids.append(self.allocator, try self.parseTypeExpr());
+        return self.node(.effect_decl, self.join(start.span, self.previousSpan()), name.lexeme, "", kids.items);
     }
 
     fn parseInvariant(self: *Parser) !NodeId {

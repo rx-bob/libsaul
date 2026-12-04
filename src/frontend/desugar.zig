@@ -51,7 +51,15 @@ pub const Desugarer = struct {
             switch (node.kind) {
                 .type_decl => try self.reserveType(node, .sum),
                 .record_decl => try self.reserveType(node, .record),
-                .machine_decl => try self.reserveType(node, .record),
+                .machine_decl => {
+                    try self.reserveType(node, .record);
+                    for (self.ast.childIds(id)) |child_id| {
+                        var effect = self.ast.get(child_id);
+                        if (effect.kind != .effect_decl) continue;
+                        effect.name = try self.effectResultName(node.name, effect.name);
+                        try self.reserveType(effect, .record);
+                    }
+                },
                 else => {},
             }
         }
@@ -124,6 +132,8 @@ pub const Desugarer = struct {
             if (child.kind == .param and child.name.len != 0) {
                 const type_id = if (self.ast.child(child_id, 0)) |ty| try self.resolveType(ty, null) else @as(core.TypeId, @fromBackingInt(@intCast(0)));
                 try fields.append(allocator, .{ .name = try self.module.intern(child.name), .ty = type_id });
+            } else if (child.kind == .effect_decl) {
+                try self.fillEffectResult(node.name, child_id);
             } else if (child.kind == .action_decl and !std.mem.eql(u8, child.op, "init")) {
                 try action_nodes.append(allocator, child_id);
             }
@@ -165,6 +175,54 @@ pub const Desugarer = struct {
         });
     }
 
+    fn effectResultName(self: *Desugarer, world_name: []const u8, effect_name: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.module.allocator(), "{s}_{s}_Effect", .{ world_name, effect_name });
+    }
+
+    fn fillEffectResult(self: *Desugarer, world_name: []const u8, id: NodeId) anyerror!void {
+        const node = self.ast.get(id);
+        const children = self.ast.childIds(id);
+        const wrapper = try self.effectResultName(world_name, node.name);
+        const declaration = self.decls_by_name.get(wrapper) orelse return;
+        const world = self.types.get(world_name) orelse return;
+        self.module.type_decls.items[declaration].fields = try self.module.allocator().dupe(core.Field, &.{
+            .{ .name = try self.module.intern("world"), .ty = world },
+            .{ .name = try self.module.intern("result"), .ty = try self.resolveType(children[children.len - 1], null) },
+        });
+    }
+
+    fn registerEffect(self: *Desugarer, machine: Machine, id: NodeId) anyerror!void {
+        const node = self.ast.get(id);
+        const owner = machine.world_owner orelse return;
+        const allocator = self.module.allocator();
+        const children = self.ast.childIds(id);
+        const parameters = try allocator.alloc(core.Param, children.len);
+        parameters[0] = .{ .name = try self.module.intern("self"), .ty = machine.state };
+        for (children[0 .. children.len - 1], parameters[1..]) |param_id, *param| {
+            const declared = self.ast.get(param_id);
+            const ty = if (self.ast.child(param_id, 0)) |type_node| try self.resolveType(type_node, null) else missing: {
+                try self.report(declared.span, .type_error, "effect arguments require declared types");
+                break :missing @as(core.TypeId, @enumFromInt(0));
+            };
+            param.* = .{ .name = try self.module.intern(declared.name), .ty = ty };
+        }
+        const qualified = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ machine.name, node.name });
+        const wrapper = try self.effectResultName(machine.name, node.name);
+        const result = self.types.get(wrapper) orelse return;
+        const function = try self.addSignature(.{
+            .name = try self.module.intern(qualified),
+            .params = parameters,
+            .result = result,
+            .role = self.role,
+            .span = node.span,
+        });
+        try self.module.effects.append(allocator, .{
+            .owner = owner,
+            .name = try self.module.intern(node.name),
+            .function = function,
+        });
+    }
+
     fn registerSignatures(self: *Desugarer) anyerror!void {
         const kids = self.ast.childIds(self.ast.root);
         for (kids) |id| {
@@ -188,6 +246,8 @@ pub const Desugarer = struct {
                 const full = try std.fmt.allocPrint(self.module.allocator(), "{s}.{s}", .{ machine.name, child.name });
                 const fn_id = try self.addFunctionSignature(child_id, full, machine.name);
                 try self.functions.append(self.module.allocator(), .{ .node = child_id, .name = full, .id = fn_id, .machine = machine.name });
+            } else if (child.kind == .effect_decl) {
+                try self.registerEffect(machine, child_id);
             } else if (child.kind == .action_decl and std.mem.eql(u8, child.op, "init")) {
                 const full = try std.fmt.allocPrint(self.module.allocator(), "{s}.init", .{machine.name});
                 const fn_id = try self.addHeaderSignature(child_id, full, machine.state, machine.name, true);

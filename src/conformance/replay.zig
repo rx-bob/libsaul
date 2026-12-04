@@ -8,9 +8,15 @@ const coverage = @import("coverage.zig");
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const Value = runtime.Value;
-const Error = codec.Error || error{ InvalidReplayOrder, ReplayTerminated, NoWorld, UnknownWorldField };
+const Error = codec.Error || error{ InvalidReplayOrder, ReplayTerminated, NoWorld, UnknownWorldField, UnknownEffect };
 
 pub const Operation = enum { init, action };
+
+const EffectCall = struct {
+    name: ir.SymId,
+    arguments: []const Value,
+    result: Value,
+};
 
 const Pending = struct {
     memory: Arena,
@@ -22,6 +28,7 @@ const Pending = struct {
     choices: []const eval.Choice,
     action_value: ?Value,
     fuel: usize,
+    effects: std.ArrayList(EffectCall) = .empty,
 };
 
 pub const Session = struct {
@@ -118,6 +125,61 @@ pub const Session = struct {
             arena = Arena.init(self.allocator);
             self.world_state = successor;
         }
+        return reply;
+    }
+
+    pub fn callEffect(self: *Session, input: []const u8) Error![]u8 {
+        if (self.terminated) return error.ReplayTerminated;
+        const pending = if (self.pending) |*step| step else return error.InvalidReplayOrder;
+        if (pending.operation != .action) return error.InvalidReplayOrder;
+        if (self.world_machine == null) return error.NoWorld;
+        var arena = Arena.init(self.allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const request = try codec.parse(scratch, input);
+        const name = try codec.field(request, "name");
+        const arguments = try codec.field(request, "args");
+        if (request.object.count() != 2 or name != .string or arguments != .array) return error.InvalidValue;
+        const effect = for (self.module.effects.items) |candidate| {
+            if (candidate.owner == self.machine.name and std.mem.eql(u8, self.module.interner.get(candidate.name), name.string)) break candidate;
+        } else return error.UnknownEffect;
+        const signature = self.module.signatures.items[@backingInt(effect.function)];
+        if (arguments.array.items.len != signature.params.len - 1) return error.InvalidValue;
+        const values = try scratch.alloc(Value, signature.params.len);
+        values[0] = try self.world_state.?.clone(&arena);
+        for (arguments.array.items, signature.params[1..], values[1..]) |arg, param, *value| {
+            value.* = try codec.decodeValue(self.module, scratch, param.ty, arg);
+        }
+        var evaluator = eval.Evaluator.init(self.module, scratch);
+        const evaluated = try evaluator.call(effect.function, values);
+        const world_field = self.module.interner.find("world") orelse return error.InvalidOutcome;
+        const result_field = self.module.interner.find("result") orelse return error.InvalidOutcome;
+        const world = evaluated.field(world_field) orelse return error.InvalidOutcome;
+        const result = evaluated.field(result_field) orelse return error.InvalidOutcome;
+
+        var output: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer output.deinit();
+        var json: std.json.Stringify = .{ .writer = &output.writer };
+        try json.beginObject();
+        try json.objectField("ok");
+        try json.write(true);
+        try json.objectField("result");
+        try codec.writeValue(&json, self.module, self.allocator, result);
+        try json.endObject();
+        const reply = try output.toOwnedSlice();
+        errdefer self.allocator.free(reply);
+
+        const journal = pending.memory.allocator();
+        try pending.effects.ensureUnusedCapacity(journal, 1);
+        const saved_args = try journal.alloc(Value, values.len - 1);
+        for (saved_args, values[1..]) |*saved, arg| saved.* = try arg.clone(&pending.memory);
+        const saved_result = try result.clone(&pending.memory);
+        pending.effects.appendAssumeCapacity(.{ .name = effect.name, .arguments = saved_args, .result = saved_result });
+
+        self.world_memory.deinit();
+        self.world_memory = arena;
+        arena = Arena.init(self.allocator);
+        self.world_state = world;
         return reply;
     }
 
@@ -240,6 +302,7 @@ pub const Session = struct {
                 branches = &.{};
             }
         }
+        verdict.effects = pending.effects.items;
         const bytes = try verdict.encode(self.module, self.allocator);
         errdefer self.allocator.free(bytes);
         if (self.purpose == .normal) {
@@ -322,6 +385,7 @@ const Verdict = struct {
     expected: Evidence = .none,
     actual: Evidence = .none,
     rejected_candidates: []const RejectedCandidate = &.{},
+    effects: []const EffectCall = &.{},
 
     fn compare(self: *Verdict, module: *const ir.CoreModule, scratch: Allocator, expected: codec.Outcome, actual: codec.Observation, pre_state: ?Value) Error!void {
         if (actual == .host_crash) {
@@ -418,6 +482,23 @@ const Verdict = struct {
                 try json.write(candidate.kind);
                 try json.objectField("field_path");
                 try writePath(&json, candidate.path);
+                try json.endObject();
+            }
+            try json.endArray();
+        }
+        if (self.effects.len != 0) {
+            try json.objectField("effects");
+            try json.beginArray();
+            for (self.effects) |effect| {
+                try json.beginObject();
+                try json.objectField("name");
+                try json.write(module.interner.get(effect.name));
+                try json.objectField("args");
+                try json.beginArray();
+                for (effect.arguments) |arg| try codec.writeValue(&json, module, allocator, arg);
+                try json.endArray();
+                try json.objectField("result");
+                try codec.writeValue(&json, module, allocator, effect.result);
                 try json.endObject();
             }
             try json.endArray();

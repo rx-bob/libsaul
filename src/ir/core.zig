@@ -80,6 +80,10 @@ pub const MachineMetadata = struct {
     world_owner: ?SymId = null,
 };
 
+/// Effect functions accept the current world followed by their declared
+/// arguments and return a record with successor world and result.
+pub const Effect = struct { owner: SymId, name: SymId, function: FnId };
+
 pub const Expr = union(enum) {
     variable: SymId,
     nat: u64,
@@ -143,6 +147,7 @@ pub const CoreModule = struct {
     laws: std.ArrayList(LawDecl) = .empty,
     proof_decls: std.ArrayList(ProofDecl) = .empty,
     machines: std.ArrayList(MachineMetadata) = .empty,
+    effects: std.ArrayList(Effect) = .empty,
 
     pub fn init(backing_allocator: std.mem.Allocator) std.mem.Allocator.Error!CoreModule {
         const arena = try backing_allocator.create(std.heap.ArenaAllocator);
