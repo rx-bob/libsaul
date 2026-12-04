@@ -1,0 +1,321 @@
+{
+  "contract_id": "e20af0b0e0b9d90a199b26d46e09178b84d8d613cf34c5bbd78bbbc84fabef3f",
+  "init": {
+    "args": [],
+    "observation": {
+      "state": {
+        "primary": {
+          "t1": {
+            "$args": [
+              {
+                "$args": [],
+                "$variant": "first"
+              }
+            ],
+            "$variant": "some"
+          },
+          "t2": {
+            "$args": [
+              {
+                "$args": [],
+                "$variant": "second"
+              }
+            ],
+            "$variant": "some"
+          },
+          "t3": {
+            "$args": [],
+            "$variant": "none"
+          }
+        },
+        "reverse": {
+          "t1": {
+            "$args": [
+              {
+                "$args": [],
+                "$variant": "first"
+              }
+            ],
+            "$variant": "some"
+          },
+          "t2": {
+            "$args": [
+              {
+                "$args": [],
+                "$variant": "second"
+              }
+            ],
+            "$variant": "some"
+          },
+          "t3": {
+            "$args": [],
+            "$variant": "none"
+          }
+        }
+      },
+      "status": "accepted"
+    },
+    "verdict": {
+      "action": "init",
+      "actual": null,
+      "expected": null,
+      "field_path": [],
+      "kind": "matched",
+      "ok": true
+    }
+  },
+  "machine": "ProviderQuotaRouter",
+  "steps": [
+    {
+      "action": {
+        "args": [
+          {
+            "$args": [],
+            "$variant": "first"
+          }
+        ],
+        "name": "fill_account"
+      },
+      "environment": true,
+      "step": 1,
+      "verdict": {
+        "ok": true,
+        "status": "accepted"
+      }
+    },
+    {
+      "action": {
+        "args": [
+          {
+            "$args": [],
+            "$variant": "t3"
+          }
+        ],
+        "name": "route"
+      },
+      "effects": [
+        {
+          "args": [
+            {
+              "$args": [],
+              "$variant": "second"
+            },
+            {
+              "$args": [],
+              "$variant": "t3"
+            }
+          ],
+          "name": "provider_query",
+          "result": {
+            "$args": [
+              1
+            ],
+            "$variant": "ok"
+          }
+        }
+      ],
+      "observation": {
+        "state": {
+          "primary": {
+            "t1": {
+              "$args": [
+                {
+                  "$args": [],
+                  "$variant": "first"
+                }
+              ],
+              "$variant": "some"
+            },
+            "t2": {
+              "$args": [
+                {
+                  "$args": [],
+                  "$variant": "second"
+                }
+              ],
+              "$variant": "some"
+            },
+            "t3": {
+              "$args": [
+                {
+                  "$args": [],
+                  "$variant": "second"
+                }
+              ],
+              "$variant": "some"
+            }
+          },
+          "reverse": {
+            "t1": {
+              "$args": [
+                {
+                  "$args": [],
+                  "$variant": "first"
+                }
+              ],
+              "$variant": "some"
+            },
+            "t2": {
+              "$args": [
+                {
+                  "$args": [],
+                  "$variant": "second"
+                }
+              ],
+              "$variant": "some"
+            },
+            "t3": {
+              "$args": [
+                {
+                  "$args": [],
+                  "$variant": "second"
+                }
+              ],
+              "$variant": "some"
+            }
+          }
+        },
+        "status": "accepted"
+      },
+      "observed_choice": {
+        "$args": [
+          {
+            "$args": [],
+            "$variant": "second"
+          }
+        ],
+        "$variant": "some"
+      },
+      "step": 2,
+      "verdict": {
+        "action": "route",
+        "actual": null,
+        "expected": null,
+        "field_path": [],
+        "kind": "matched",
+        "ok": true
+      }
+    },
+    {
+      "action": {
+        "args": [
+          {
+            "$args": [],
+            "$variant": "t2"
+          },
+          {
+            "$args": [],
+            "$variant": "first"
+          }
+        ],
+        "name": "fallback"
+      },
+      "effects": [
+        {
+          "args": [
+            {
+              "$args": [],
+              "$variant": "first"
+            },
+            {
+              "$args": [],
+              "$variant": "t2"
+            }
+          ],
+          "name": "provider_query",
+          "result": {
+            "$args": [
+              {
+                "$sym": "out_of_quota"
+              }
+            ],
+            "$variant": "err"
+          }
+        }
+      ],
+      "observation": {
+        "reason": "out_of_quota",
+        "state": {
+          "primary": {
+            "t1": {
+              "$args": [
+                {
+                  "$args": [],
+                  "$variant": "first"
+                }
+              ],
+              "$variant": "some"
+            },
+            "t2": {
+              "$args": [
+                {
+                  "$args": [],
+                  "$variant": "second"
+                }
+              ],
+              "$variant": "some"
+            },
+            "t3": {
+              "$args": [
+                {
+                  "$args": [],
+                  "$variant": "second"
+                }
+              ],
+              "$variant": "some"
+            }
+          },
+          "reverse": {
+            "t1": {
+              "$args": [
+                {
+                  "$args": [],
+                  "$variant": "first"
+                }
+              ],
+              "$variant": "some"
+            },
+            "t2": {
+              "$args": [],
+              "$variant": "none"
+            },
+            "t3": {
+              "$args": [
+                {
+                  "$args": [],
+                  "$variant": "second"
+                }
+              ],
+              "$variant": "some"
+            }
+          }
+        },
+        "status": "rejected"
+      },
+      "step": 3,
+      "verdict": {
+        "action": "fallback",
+        "actual": {
+          "$args": [
+            {
+              "$args": [],
+              "$variant": "second"
+            }
+          ],
+          "$variant": "some"
+        },
+        "expected": {
+          "$args": [],
+          "$variant": "none"
+        },
+        "field_path": [
+          "primary",
+          "t2"
+        ],
+        "kind": "field_mismatch",
+        "ok": true
+      }
+    }
+  ],
+  "version": 1
+}

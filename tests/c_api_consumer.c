@@ -520,3 +520,67 @@ void saul_c_consumer_test(void) {
     expect_and_free(saul_bundle_verify(NULL), "InvalidBundle");
     saul_bytes_free(empty);
 }
+
+typedef struct {
+    SaulBytes request;
+    SaulBytes expected_reply;
+} ReplayEffect;
+
+typedef struct {
+    size_t index;
+    bool environment;
+    SaulBytes action;
+    const ReplayEffect *effects;
+    size_t effect_count;
+    SaulBytes observation;
+    SaulBytes expected_verdict;
+} ReplayStep;
+
+typedef struct {
+    SaulBytes machine;
+    SaulBytes expected_coverage;
+    SaulBytes init_args;
+    SaulBytes init_observation;
+    SaulBytes expected_init_verdict;
+    const ReplayStep *steps;
+    size_t step_count;
+} ReplayFixture;
+
+typedef bool (*ReplayCheck)(SaulBytes expected, SaulBytes actual);
+
+static void check_and_free(ReplayCheck check, SaulBytes expected, SaulBytes actual) {
+    assert(actual.ptr && check(expected, actual));
+    saul_bytes_free(actual);
+}
+
+void saul_c_consumer_replay(SaulBytes laws, SaulBytes proof, const ReplayFixture *fixture, ReplayCheck check) {
+    SaulBundle *bundle = saul_bundle_compile(input("ProviderQuotaRouter.laws.saul"), laws,
+        input("ProviderQuotaRouter.proof.saul"), proof);
+    assert(bundle);
+    expect_and_free(saul_bundle_verify(bundle), "\"ok\":true");
+    SaulCoverage *coverage = saul_coverage_start(bundle, fixture->machine);
+    assert(coverage);
+    check_and_free(check, fixture->expected_coverage, saul_coverage_report(coverage));
+    saul_coverage_free(coverage);
+    SaulReplay *replay = saul_replay_start(bundle, fixture->machine);
+    assert(replay);
+    expect_and_free(saul_replay_begin_init(replay, fixture->init_args), "\"ok\":true");
+    check_and_free(check, fixture->expected_init_verdict, saul_replay_finish_init(replay, fixture->init_observation));
+    for (size_t i = 0; i < fixture->step_count; ++i) {
+        const ReplayStep *step = &fixture->steps[i];
+        assert(step->index == i + 1);
+        if (step->environment) {
+            assert(step->effect_count == 0);
+            check_and_free(check, step->expected_verdict, saul_replay_apply_environment(replay, step->action));
+            continue;
+        }
+        expect_and_free(saul_replay_begin_action(replay, step->action), "\"ok\":true");
+        for (size_t call = 0; call < step->effect_count; ++call) {
+            const ReplayEffect *effect = &step->effects[call];
+            check_and_free(check, effect->expected_reply, saul_replay_call_effect(replay, effect->request));
+        }
+        check_and_free(check, step->expected_verdict, saul_replay_finish_action(replay, step->observation));
+    }
+    saul_replay_free(replay);
+    saul_bundle_free(bundle);
+}
