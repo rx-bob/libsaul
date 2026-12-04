@@ -68,6 +68,12 @@ SaulBytes saul_machine_init(SaulBundle* bundle, SaulBytes machine, SaulBytes arg
  * a rejected successor. Reason-only rejection outcomes preserve the old state.
  */
 SaulBytes saul_machine_step(SaulBundle* bundle, SaulBytes machine, SaulBytes state_json, SaulBytes action_json);
+/* Checks init_args and the ordered steps' action inputs, including environment
+ * steps, against the verified machine without evaluating them. Returns ok=true
+ * on success, or ok=false with an error and, for invalid inputs, a step index.
+ * Index zero means initialization and action steps are one-based.
+ */
+SaulBytes saul_machine_validate_trace(SaulBundle* bundle, SaulBytes machine, SaulBytes trace_json);
 SaulBytes saul_machine_generate_traces(
     SaulBundle* bundle, SaulBytes machine,
     uint64_t seed, uint32_t count, uint32_t max_steps

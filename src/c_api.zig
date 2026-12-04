@@ -144,6 +144,21 @@ export fn saul_machine_step(bundle_ptr: ?*SaulBundle, machine_name: SaulBytes, s
     return SaulBytes.from(out.toOwnedSlice() catch |err| return diagnostic(err));
 }
 
+export fn saul_machine_validate_trace(bundle_ptr: ?*SaulBundle, machine_name: SaulBytes, trace_json: SaulBytes) callconv(.c) SaulBytes {
+    const handle = bundle_ptr orelse return diagnostic(error.InvalidBundle);
+    const name = machine_name.slice() orelse return diagnostic(error.InvalidBytes);
+    const trace = trace_json.slice() orelse return diagnostic(error.InvalidBytes);
+    handle.acquire();
+    defer handle.lock.unlock();
+    if (!(handle.ensureVerified() catch |err| return diagnostic(err))) return diagnostic(error.UnverifiedBundle);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    codec.validateTraceInputs(&handle.bundle.module, scratch.allocator(), name, trace, &out.writer) catch |err| return diagnostic(err);
+    return SaulBytes.from(out.toOwnedSlice() catch |err| return diagnostic(err));
+}
+
 export fn saul_machine_generate_traces(bundle_ptr: ?*SaulBundle, machine_name: SaulBytes, seed: u64, count: u32, max_steps: u32) callconv(.c) SaulBytes {
     const handle = bundle_ptr orelse return diagnostic(error.InvalidBundle);
     const name = machine_name.slice() orelse return diagnostic(error.InvalidBytes);

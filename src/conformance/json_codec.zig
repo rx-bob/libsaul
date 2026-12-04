@@ -587,6 +587,28 @@ pub fn decodeAction(module: *ir.CoreModule, allocator: std.mem.Allocator, machin
     return error.InvalidValue;
 }
 
+pub fn validateTraceInputs(module: *ir.CoreModule, allocator: std.mem.Allocator, name: []const u8, input: []const u8, writer: *std.Io.Writer) Error!void {
+    const service = try machine(module, name);
+    const trace = try parse(allocator, input);
+    const init = try field(trace, "init_args");
+    const steps = try field(trace, "steps");
+    if (steps != .array) return error.InvalidValue;
+    _ = decodeArgs(module, allocator, service, init) catch |err| return writeTraceInputError(writer, err, 0);
+    for (steps.array.items, 1..) |step, index| {
+        const action = field(step, "action") catch |err| return writeTraceInputError(writer, err, index);
+        const info = if (step.object.get("environment")) |environment| machine_info: {
+            if (environment != .bool or !environment.bool) return writeTraceInputError(writer, error.InvalidValue, index);
+            break :machine_info world(module, service) orelse return writeTraceInputError(writer, error.InvalidValue, index);
+        } else service;
+        _ = decodeAction(module, allocator, info, action) catch |err| return writeTraceInputError(writer, err, index);
+    }
+    writer.writeAll("{\"ok\":true}") catch return error.WriteFailed;
+}
+
+fn writeTraceInputError(writer: *std.Io.Writer, err: Error, step: usize) Error!void {
+    std.json.Stringify.value(.{ .ok = false, .@"error" = @errorName(err), .step = step }, .{}, writer) catch return error.WriteFailed;
+}
+
 pub fn evalMachineInitJson(module: *ir.CoreModule, allocator: std.mem.Allocator, name: []const u8, input: []const u8, writer: *std.Io.Writer) Error!void {
     const info = try machine(module, name);
     const args = try decodeArgs(module, allocator, info, try parse(allocator, input));

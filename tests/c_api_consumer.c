@@ -168,6 +168,12 @@ static void test_machine_description(void) {
     SaulBytes second = saul_machine_describe(bundle, input("Account"));
     expect_and_free(saul_machine_describe(bundle, input("Missing")), "\"error\":\"UnknownMachine\"");
     expect_and_free(saul_machine_describe(bundle, (SaulBytes){NULL, 1}), "\"error\":\"InvalidBytes\"");
+    expect_and_free(saul_machine_validate_trace(bundle, input("Account"),
+        input("{\"init_args\":[0,1],\"steps\":[{\"action\":{\"name\":\"deposit\",\"args\":[1]}}]}")),
+        "{\"ok\":true}");
+    expect_and_free(saul_machine_validate_trace(bundle, input("Account"),
+        input("{\"init_args\":[0,1],\"steps\":[{\"action\":{\"name\":\"deposit\",\"args\":[-1]}}]}")),
+        "\"step\":1");
     saul_bundle_free(bundle);
     assert(first.ptr && second.ptr && first.len == second.len);
     assert(memcmp(first.ptr, second.ptr, first.len) == 0);
