@@ -60,7 +60,7 @@ pub fn generateTrace(module: *const ir.CoreModule, allocator: std.mem.Allocator,
         const value: Value = .{ .variant = .{ .name = action.name, .args = args } };
         const expected = try codec.outcome(module, try evaluator.call(info.step_fn, &.{ state, value }));
         step.* = .{ .action = value, .expected = expected };
-        if (expected == .accepted) state = expected.accepted;
+        state = expected.successor() orelse state;
     }
     return .{ .init_args = init_args, .init_result = result, .steps = steps };
 }
@@ -183,7 +183,7 @@ pub fn simulate(module: *const ir.CoreModule, allocator: std.mem.Allocator, info
     for (steps, actions) |*step, action| {
         const result = try codec.outcome(module, try evaluator.call(info.step_fn, &.{ state, action }));
         step.* = .{ .action = action, .expected = result };
-        if (result == .accepted) state = result.accepted;
+        state = result.successor() orelse state;
     }
     return .{ .init_args = init_args, .init_result = init_result, .steps = steps };
 }

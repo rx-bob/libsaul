@@ -414,3 +414,47 @@ test "choose remains an ordinary identifier inside expressions" {
     defer bundle.deinit();
     try verify(&bundle, true);
 }
+
+test "rejected cleanup preserves invariant and its legacy reason pattern" {
+    const source = @embedFile("fixtures/rejected_successor.saul");
+    var bundle = try Bundle.compileSingle(testing.allocator, "assignment.saul", source);
+    defer bundle.deinit();
+    try verify(&bundle, true);
+
+    const broken = try std.mem.replaceOwned(u8, testing.allocator, source, "primary: false, reverse: false", "primary: false, reverse: true");
+    defer testing.allocator.free(broken);
+    var invalid = try Bundle.compileSingle(testing.allocator, "assignment.saul", broken);
+    defer invalid.deinit();
+    try verify(&invalid, false);
+    const failed = invalid.diagnostics.slice()[0];
+    try testing.expectEqualStrings("indexes_agree", invalid.module.interner.get(invalid.module.laws.items[failed.failed_law.?].name));
+}
+
+test "rejected proof cases distinguish arbitrary hidden successors" {
+    const source = @embedFile("fixtures/rejected_successor.saul") ++
+        \\def reason_result(reason: Symbol) : StepResult(Assignment)
+        \\  StepResult.rejected(reason)
+        \\end
+        \\
+        \\law :forgets_cleanup do |result: StepResult(Assignment)|
+        \\  case result
+        \\  when StepResult.accepted(_) then true
+        \\  when StepResult.rejected(reason) then result == reason_result(reason)
+        \\  end
+        \\end
+        \\
+        \\proof :forgets_cleanup do |result|
+        \\  case result
+        \\  when StepResult.accepted(state) then qed
+        \\  when StepResult.rejected(reason) then qed
+        \\  end
+        \\end
+        \\
+    ;
+    var bundle = try Bundle.compileSingle(testing.allocator, "assignment.saul", source);
+    defer bundle.deinit();
+    try verify(&bundle, false);
+    const failed = bundle.diagnostics.slice()[0];
+    try testing.expectEqual(saul.ir.diagnostics.DiagnosticKind.proof_failure, failed.kind);
+    try testing.expectEqualStrings("forgets_cleanup", bundle.module.interner.get(bundle.module.laws.items[failed.failed_law.?].name));
+}

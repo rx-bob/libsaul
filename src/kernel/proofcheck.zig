@@ -268,35 +268,48 @@ const Verifier = struct {
                 arg.* = try context.makeVariable(name);
                 try typing.append(self.allocator, .{ .name = name, .ty = field.ty });
             }
-            const value = try context.makeConstructor(constructor.name, args);
-            const target_name: ?core.SymId = if (self.module.expressions.items[@intFromEnum(subject_expr)] == .variable)
-                self.module.expressions.items[@intFromEnum(subject_expr)].variable
+            const target_name: ?core.SymId = if (self.module.expressions.items[@backingInt(subject_expr)] == .variable)
+                self.module.expressions.items[@backingInt(subject_expr)].variable
             else
                 null;
             const aliases = if (target_name) |name| try collectAliases(self.allocator, context, name, subject) else &.{};
-            if (aliases.len != 0) {
-                try bindNames(context, aliases, value);
-            } else {
-                try context.assume(try context.equal(subject, value), true);
-            }
 
-            if (induction) {
-                if (target_name != null) for (constructor.fields, branch.binders) |field, binder_name| {
-                    if (!isRecursiveType(self.module, subject_type, field.ty)) continue;
-                    const recursive = try context.makeVariable(binder_name);
-                    try bindNames(context, aliases, recursive);
-                    const ih = try context.proposition(goal_id);
+            var cases: [2][]*simp.Term = undefined;
+            cases[0] = args;
+            var case_count: usize = 1;
+            if (std.mem.eql(u8, self.module.interner.get(constructor.name), "StepResult.rejected")) {
+                // Both forms share the public reason binder. The hidden cleanup
+                // state is arbitrary and independent of the visible reason.
+                const successor = try context.makeFreshValue();
+                cases[1] = try self.allocator.dupe(*simp.Term, &.{ args[0], successor });
+                case_count = 2;
+            }
+            for (cases[0..case_count]) |arguments| {
+                const value = try context.makeConstructor(constructor.name, arguments);
+                if (aliases.len != 0) {
                     try bindNames(context, aliases, value);
-                    try context.assume(ih, true);
-                };
+                } else {
+                    try context.assume(try context.equal(subject, value), true);
+                }
+
+                if (induction) {
+                    if (target_name != null) for (constructor.fields, branch.binders) |field, binder_name| {
+                        if (!isRecursiveType(self.module, subject_type, field.ty)) continue;
+                        const recursive = try context.makeVariable(binder_name);
+                        try bindNames(context, aliases, recursive);
+                        const ih = try context.proposition(goal_id);
+                        try bindNames(context, aliases, value);
+                        try context.assume(ih, true);
+                    };
+                }
+                if (!try self.checkProof(branch.proof, goal_id, context, typing, law_index, proof_index)) {
+                    try self.failure(law_index, goal_id, null, context, "proof branch did not discharge its goal");
+                    return false;
+                }
+                context.bindings.shrinkRetainingCapacity(old_bindings);
+                context.facts.shrinkRetainingCapacity(old_facts);
             }
-            if (!try self.checkProof(branch.proof, goal_id, context, typing, law_index, proof_index)) {
-                try self.failure(law_index, goal_id, null, context, "proof branch did not discharge its goal");
-                return false;
-            }
-            context.bindings.shrinkRetainingCapacity(old_bindings);
             typing.shrinkRetainingCapacity(old_typing);
-            context.facts.shrinkRetainingCapacity(old_facts);
         }
         return true;
     }

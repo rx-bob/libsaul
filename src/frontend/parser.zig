@@ -348,6 +348,11 @@ pub const Parser = struct {
         if (self.current.kind == .kw_reject) {
             const start = self.advance();
             const reason = try self.parseExpression(0);
+            if (self.current.kind == .comma) {
+                _ = self.advance();
+                const successor = try self.parseExpression(0);
+                return self.node(.reject_stmt, self.join(start.span, self.ast.get(successor).span), "", "", &.{ reason, successor });
+            }
             return self.node(.reject_stmt, self.join(start.span, self.ast.get(reason).span), "", "", &.{reason});
         }
         if (self.current.kind == .identifier and self.lookahead.kind == .assign) {

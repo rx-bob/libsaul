@@ -21,10 +21,18 @@ pub const Interner = struct {
         return self.internHashed(value, std.hash.Wyhash.hash(0, value));
     }
 
+    pub fn find(self: *const Interner, value: []const u8) ?SymId {
+        return self.findHashed(value, std.hash.Wyhash.hash(0, value));
+    }
+
+    fn findHashed(self: *const Interner, value: []const u8, hash: u64) ?SymId {
+        const bucket = self.buckets.get(hash) orelse return null;
+        for (bucket.items) |id| if (std.mem.eql(u8, self.get(id), value)) return id;
+        return null;
+    }
+
     fn internHashed(self: *Interner, value: []const u8, hash: u64) std.mem.Allocator.Error!SymId {
-        if (self.buckets.get(hash)) |bucket| {
-            for (bucket.items) |id| if (std.mem.eql(u8, self.get(id), value)) return id;
-        }
+        if (self.findHashed(value, hash)) |id| return id;
         if (self.ranges.items.len > std.math.maxInt(u32) or value.len > std.math.maxInt(u32) or self.text.items.len > std.math.maxInt(u32) - value.len) return error.OutOfMemory;
         const id: SymId = @enumFromInt(self.ranges.items.len);
         const start: u32 = @intCast(self.text.items.len);

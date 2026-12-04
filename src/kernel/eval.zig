@@ -243,8 +243,9 @@ pub const Evaluator = struct {
                     },
                     .boolean => |flag| return pattern_ctor.fields.len == 0 and eql(name, if (flag) "true" else "false"),
                     .variant => |variant| {
-                        if (variant.name != pattern_ctor.name or variant.args.len != pattern_ctor.fields.len) return false;
-                        for (variant.args, pattern_ctor.fields) |arg, subpattern| {
+                        if (variant.name != pattern_ctor.name or ir.constructorPatternArity(name, variant.args.len) != pattern_ctor.fields.len)
+                            return false;
+                        for (variant.args[0..pattern_ctor.fields.len], pattern_ctor.fields) |arg, subpattern| {
                             if (!try self.match(subpattern, arg, scope)) return false;
                         }
                         return true;
@@ -259,6 +260,21 @@ pub const Evaluator = struct {
         if (eql(name, "Bool.not")) return .{ .boolean = !try truth(args[0]) };
         if (eql(name, "Bool.and")) return .{ .boolean = (try truth(args[0])) and (try truth(args[1])) };
         if (eql(name, "Bool.or")) return .{ .boolean = (try truth(args[0])) or (try truth(args[1])) };
+        if (eql(name, ir.step_reject_successor_fn)) {
+            const rejected = self.module.interner.find("StepResult.rejected") orelse return error.MissingDefinition;
+            return .{ .variant = .{ .name = rejected, .args = args } };
+        }
+        if (eql(name, ir.step_result_successor_fn)) {
+            if (args[0] != .variant) return error.InvalidArgument;
+            const variant = args[0].variant;
+            const constructor = self.module.interner.get(variant.name);
+            if (ir.stepResultSuccessorIndex(constructor, variant.args.len)) |index| {
+                const some = self.module.interner.find("Option.some") orelse return error.MissingDefinition;
+                return .{ .variant = .{ .name = some, .args = variant.args[index..][0..1] } };
+            }
+            const none = self.module.interner.find("Option.none") orelse return error.MissingDefinition;
+            return .{ .variant = .{ .name = none, .args = &.{} } };
+        }
         if (eql(name, "StepResult.accepted?") or eql(name, "StepResult.rejected?")) {
             if (args[0] != .variant) return error.InvalidArgument;
             const constructor = self.module.interner.get(args[0].variant.name);

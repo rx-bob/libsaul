@@ -1,0 +1,53 @@
+machine Assignment
+  field primary: Bool
+  field reverse: Bool
+  init()
+  action fallback()
+  action assign()
+
+  invariant :indexes_agree do |state: Assignment|
+    state.primary == state.reverse
+  end
+end
+
+implement Assignment
+  def init() : StepResult(Assignment)
+    StepResult.accepted(Assignment.new(primary: true, reverse: true))
+  end
+
+  on fallback() do
+    if self.primary or self.reverse
+      reject :exhausted, self.with(primary: false, reverse: false)
+    else
+      reject :exhausted
+    end
+  end
+
+  on assign() do
+    guard not self.primary and not self.reverse, :stale
+    self.with(primary: true, reverse: true)
+  end
+end
+
+proof :indexes_agree do
+  init do
+    qed
+  end
+  step do |state, act, ih|
+    case act
+    when AssignmentAction.fallback then qed
+    when AssignmentAction.assign then qed
+    end
+  end
+end
+
+law :fallback_reason do |state: Assignment|
+  case state.fallback()
+  when StepResult.accepted(_) then false
+  when StepResult.rejected(reason) then reason == :exhausted
+  end
+end
+
+proof :fallback_reason do |state|
+  qed
+end

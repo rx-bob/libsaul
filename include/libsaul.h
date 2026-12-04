@@ -50,6 +50,9 @@ SaulBytes saul_bundle_verify(SaulBundle* bundle);
  */
 SaulBytes saul_machine_describe(SaulBundle* bundle, SaulBytes machine);
 SaulBytes saul_machine_init(SaulBundle* bundle, SaulBytes machine, SaulBytes args_json);
+/* A rejected outcome has a reason and includes state when the action declares
+ * a rejected successor. Reason-only rejection outcomes preserve the old state.
+ */
 SaulBytes saul_machine_step(SaulBundle* bundle, SaulBytes machine, SaulBytes state_json, SaulBytes action_json);
 SaulBytes saul_machine_generate_traces(
     SaulBundle* bundle, SaulBytes machine,
@@ -70,15 +73,16 @@ SaulBytes saul_machine_generate_traces(
  * {"status":"rejected","reason":"..."} for a rejected init, or
  * {"status":"host_crash"} for a host failure. The reason must match exactly.
  * Omitting a reason yields a reason mismatch when the model rejects. A
- * rejected action must report state, which must match the pre-action state.
+ * rejected action must report state, which must match the declared rejected
+ * successor or the pre-action state when no successor is declared.
  *
  * Finish returns an object with ok:true, kind, action ("init" during
  * initialization), field_path, expected and actual. Field path is an array of
  * field names and argument indices. Kind is matched, status_mismatch,
  * field_mismatch, reason_mismatch, or host_crash. A match has an empty path and
  * null expected and actual. A divergence, host crash, or matched rejected
- * initialization terminates the session. A matched rejected action preserves
- * the model state. A finite-choice divergence additionally provides
+ * initialization terminates the session. A matched rejected action commits
+ * the declared successor or preserves the previous model state. A finite-choice divergence additionally provides
  * rejected_candidates with each candidate's kind, field_path, and the source
  * spans of the selected alternatives (source index and start/end byte offsets).
  *

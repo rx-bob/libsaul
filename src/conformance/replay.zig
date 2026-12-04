@@ -129,7 +129,7 @@ pub const Session = struct {
         const name = if (pending.action) |id| codec.shortName(self.module.interner.get(id)) else "init";
         var verdict: Verdict = .{ .action = name };
         try verdict.compare(self.module, scratch, pending.expected, observation, self.state);
-        var selected = pending.expected;
+        var successor = pending.expected.successor();
         var branches = pending.branches;
         var alternate_memory = Arena.init(self.allocator);
         defer alternate_memory.deinit();
@@ -157,10 +157,7 @@ pub const Session = struct {
                 var alternate: Verdict = .{ .action = name };
                 try alternate.compare(self.module, scratch, candidate, observation, self.state);
                 if (alternate.kind == .matched) {
-                    selected = switch (candidate) {
-                        .accepted => |value| .{ .accepted = try value.clone(&alternate_memory) },
-                        .rejected => candidate,
-                    };
+                    successor = if (candidate.successor()) |state| try state.clone(&alternate_memory) else null;
                     verdict = alternate;
                     branches = journal.items;
                     alternate_selected = true;
@@ -184,19 +181,18 @@ pub const Session = struct {
 
         if (verdict.kind != .matched) {
             self.terminated = true;
-        } else switch (selected) {
-            .accepted => |state| {
-                self.state_memory.deinit();
-                if (alternate_selected) {
-                    self.state_memory = alternate_memory;
-                    alternate_memory = Arena.init(self.allocator);
-                } else {
-                    self.state_memory = pending.memory;
-                    pending.memory = Arena.init(self.allocator);
-                }
-                self.state = state;
-            },
-            .rejected => self.terminated = operation == .init,
+        } else if (pending.expected == .rejected and operation == .init) {
+            self.terminated = true;
+        } else if (successor) |state| {
+            self.state_memory.deinit();
+            if (alternate_selected) {
+                self.state_memory = alternate_memory;
+                alternate_memory = Arena.init(self.allocator);
+            } else {
+                self.state_memory = pending.memory;
+                pending.memory = Arena.init(self.allocator);
+            }
+            self.state = state;
         }
         pending.memory.deinit();
         self.pending = null;
@@ -264,16 +260,16 @@ const Verdict = struct {
             .accepted => |state| {
                 _ = try self.compareValue(module, scratch, state, actual.accepted);
             },
-            .rejected => |reason| {
+            .rejected => |rejection| {
                 const rejected = actual.rejected;
-                const name = module.interner.get(reason);
+                const name = module.interner.get(rejection.reason);
                 if (rejected.reason == null or !std.mem.eql(u8, name, rejected.reason.?)) {
                     self.kind = .reason_mismatch;
                     try self.path.append(scratch, .{ .field = "reason" });
                     self.expected = .{ .text = name };
                     self.actual = if (rejected.reason) |observed| .{ .text = observed } else .none;
                 } else if (rejected.state) |state| {
-                    _ = try self.compareValue(module, scratch, pre_state.?, state);
+                    _ = try self.compareValue(module, scratch, rejection.successor orelse pre_state.?, state);
                 }
             },
         }

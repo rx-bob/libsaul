@@ -1071,6 +1071,17 @@ const ExprContext = struct {
         if (stmt.kind == .reject_stmt) {
             for (statements[index + 1 ..]) |discarded| try self.rejectDiscardedChoices(discarded);
             const reason = try self.lowerExpr(l.ast.child(stmt_id, 0).?, null);
+            if (l.ast.child(stmt_id, 1)) |successor_id| {
+                if (!wrap_accepted) {
+                    try l.report(stmt.span, .type_error, "a rejected successor is only allowed in an action handler");
+                }
+                const successor = try self.lowerExpr(successor_id, expected);
+                const function = findFn(l.module, try l.module.intern(core.step_reject_successor_fn)) orelse return error.MissingDefinition;
+                return l.module.addExpressionWithSpan(.{ .call = .{
+                    .function = function,
+                    .args = try l.module.allocator().dupe(core.ExprId, &.{ reason, successor }),
+                } }, stmt.span);
+            }
             return l.module.addExpressionWithSpan(.{ .constructor = .{ .name = try l.module.intern("StepResult.rejected"), .args = try l.module.allocator().dupe(core.ExprId, &.{reason}) } }, stmt.span);
         }
         if (stmt.kind == .let_stmt) {

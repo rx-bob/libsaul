@@ -62,7 +62,7 @@ fn assign(module: *const ir.CoreModule, allocator: std.mem.Allocator, random: st
                 if (trace.init_result != .accepted) return false;
                 var state = trace.init_result.accepted;
                 for (trace.steps) |step| {
-                    if (step.expected == .accepted) state = step.expected.accepted;
+                    state = step.expected.successor() orelse state;
                 }
                 break :value state;
             };

@@ -55,6 +55,21 @@ pub const ProofDecl = struct {
     role: Role,
     span: ?Span = null,
 };
+pub const step_reject_successor_fn = "$reject_with_successor";
+pub const step_result_successor_fn = "$step_result_successor";
+
+// A rejected transition can retain a successor without adding a public sum
+// constructor or changing the single reason argument seen by existing patterns.
+pub fn constructorPatternArity(name: []const u8, arguments: usize) usize {
+    return if (arguments == 2 and std.mem.eql(u8, name, "StepResult.rejected")) 1 else arguments;
+}
+
+pub fn stepResultSuccessorIndex(name: []const u8, arguments: usize) ?usize {
+    if (arguments == 1 and std.mem.eql(u8, name, "StepResult.accepted")) return 0;
+    if (arguments == 2 and std.mem.eql(u8, name, "StepResult.rejected")) return 1;
+    return null;
+}
+
 pub const MachineMetadata = struct { name: SymId, state_type: TypeId, action_type: TypeId, init_fn: FnId, step_fn: FnId };
 
 pub const Expr = union(enum) {

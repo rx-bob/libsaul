@@ -4,7 +4,17 @@ const eval = @import("../kernel/eval.zig");
 const runtime = @import("../kernel/value.zig");
 pub const Value = runtime.Value;
 
-pub const Outcome = union(enum) { accepted: Value, rejected: ir.SymId };
+pub const Outcome = union(enum) {
+    accepted: Value,
+    rejected: struct { reason: ir.SymId, successor: ?Value = null },
+
+    pub fn successor(self: Outcome) ?Value {
+        return switch (self) {
+            .accepted => |state| state,
+            .rejected => |rejection| rejection.successor,
+        };
+    }
+};
 pub const Step = struct { action: Value, expected: Outcome };
 pub const Trace = struct { init_args: []const Value, init_result: Outcome, steps: []const Step };
 pub const Error = eval.Error || error{ InvalidJson, UnknownMachine, InvalidValue, InvalidOutcome, WriteFailed };
@@ -150,11 +160,12 @@ pub fn shortName(name: []const u8) []const u8 {
 }
 
 pub fn outcome(module: *const ir.CoreModule, value: Value) Error!Outcome {
-    if (value != .variant or value.variant.args.len != 1) return error.InvalidOutcome;
+    if (value != .variant) return error.InvalidOutcome;
     const variant = shortName(module.interner.get(value.variant.name));
-    if (std.mem.eql(u8, variant, "accepted")) return .{ .accepted = value.variant.args[0] };
-    if (std.mem.eql(u8, variant, "rejected") and value.variant.args[0] == .symbol)
-        return .{ .rejected = value.variant.args[0].symbol };
+    const args = value.variant.args;
+    if (std.mem.eql(u8, variant, "accepted") and args.len == 1) return .{ .accepted = args[0] };
+    if (std.mem.eql(u8, variant, "rejected") and (args.len == 1 or args.len == 2) and args[0] == .symbol)
+        return .{ .rejected = .{ .reason = args[0].symbol, .successor = if (args.len == 2) args[1] else null } };
     return error.InvalidOutcome;
 }
 
@@ -210,9 +221,13 @@ fn writeOutcome(json: *std.json.Stringify, module: *const ir.CoreModule, allocat
             try json.objectField("state");
             try writeValue(json, module, allocator, state);
         },
-        .rejected => |reason| {
+        .rejected => |rejection| {
             try json.objectField("reason");
-            try json.write(module.interner.get(reason));
+            try json.write(module.interner.get(rejection.reason));
+            if (rejection.successor) |state| {
+                try json.objectField("state");
+                try writeValue(json, module, allocator, state);
+            }
         },
     }
     try json.endObject();
@@ -314,10 +329,17 @@ fn decodeVariant(module: *ir.CoreModule, allocator: std.mem.Allocator, declarati
     if (name != .string or args != .array) return error.InvalidValue;
     for (declaration.constructors) |ctor| {
         if (!std.mem.eql(u8, name.string, shortName(module.interner.get(ctor.name)))) continue;
-        if (args.array.items.len != ctor.fields.len) return error.InvalidValue;
-        const values = try allocator.alloc(Value, ctor.fields.len);
-        for (ctor.fields, args.array.items, values) |entry, input, *out| {
+        const inputs = args.array.items;
+        const has_successor = std.mem.eql(u8, module.interner.get(ctor.name), "StepResult.rejected") and inputs.len == 2;
+        if (!has_successor and inputs.len != ctor.fields.len) return error.InvalidValue;
+        const values = try allocator.alloc(Value, inputs.len);
+        for (ctor.fields, inputs[0..ctor.fields.len], values[0..ctor.fields.len]) |entry, input, *out| {
             out.* = try decode(module, allocator, .{ .id = entry.ty, .parameters = parameters }, input, depth + 1);
+        }
+        if (has_successor) {
+            const scope = parameters orelse return error.InvalidValue;
+            if (scope.args.len != 1) return error.InvalidValue;
+            values[1] = try decode(module, allocator, .{ .id = scope.args[0], .parameters = scope.parent }, inputs[1], depth + 1);
         }
         return .{ .variant = .{ .name = ctor.name, .args = values } };
     }

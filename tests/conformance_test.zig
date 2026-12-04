@@ -610,3 +610,143 @@ test "only finished normal replay actions credit coverage and field variation" {
     try testing.expectEqual(1, failures);
     try testing.expectEqual(1, matched_arms);
 }
+
+test "replay and trace simulation advance through rejected cleanup" {
+    const Replay = saul.conformance.replay.Session;
+    const source = @embedFile("fixtures/rejected_successor.saul");
+    var bundle = try Bundle.compileSingle(testing.allocator, "assignment.saul", source);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+
+    const fallback = "{\"name\":\"fallback\",\"args\":[]}";
+    const assign = "{\"name\":\"assign\",\"args\":[]}";
+    const initialized = "{\"status\":\"accepted\",\"state\":{\"primary\":true,\"reverse\":true}}";
+    const cleaned = "{\"status\":\"rejected\",\"reason\":\"exhausted\",\"state\":{\"primary\":false,\"reverse\":false}}";
+    const stale = "{\"status\":\"rejected\",\"reason\":\"stale\"}";
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const info = try codec.machine(&bundle.module, "Assignment");
+    const actions = [_]codec.Value{
+        try codec.decodeAction(&bundle.module, scratch, info, try codec.parse(scratch, fallback)),
+        try codec.decodeAction(&bundle.module, scratch, info, try codec.parse(scratch, assign)),
+    };
+    const trace = try generator.simulate(&bundle.module, scratch, info, &.{}, &actions);
+    const encoded = try codec.encodeTrace(scratch, &bundle.module, trace);
+    try expectContains(encoded, cleaned);
+    try expectContains(encoded, initialized);
+    try testing.expectEqual(.accepted, std.meta.activeTag(trace.steps[1].expected));
+    const without_cleanup = try generator.simulate(&bundle.module, scratch, info, &.{}, actions[1..]);
+    try expectContains(try codec.encodeTrace(scratch, &bundle.module, without_cleanup), stale);
+
+    var batch: std.Io.Writer.Allocating = .init(scratch);
+    try generator.generateTraces(&bundle.module, scratch, "Assignment", 42, 16, 8, &batch.writer);
+    const generated = (try codec.field(try codec.parse(scratch, batch.written()), "traces")).array.items;
+    var saw_assign_after_cleanup = false;
+    for (generated) |entry| {
+        var cleaned_previous = false;
+        for ((try codec.field(entry, "steps")).array.items) |step| {
+            const action_name = (try codec.field(try codec.field(step, "action"), "name")).string;
+            const expected = try codec.field(step, "expected");
+            if (cleaned_previous and std.mem.eql(u8, action_name, "assign")) {
+                try testing.expect(try status(expected, "accepted"));
+                saw_assign_after_cleanup = true;
+            }
+            cleaned_previous = std.mem.eql(u8, action_name, "fallback") and expected.object.contains("state");
+        }
+    }
+    try testing.expect(saw_assign_after_cleanup);
+
+    var shrinker = try ShrinkSession.start(&bundle.module, testing.allocator, "Assignment", encoded);
+    defer shrinker.deinit();
+    try testing.expectEqualStrings(encoded, shrinker.best());
+    try testing.expect((try shrinker.next()) != null);
+    try shrinker.report(false);
+    try expectContains((try shrinker.next()).?, stale);
+
+    const actuals = [_]struct { observation: []const u8, path: ?[]const u8 }{
+        .{ .observation = cleaned, .path = null },
+        .{ .observation = "{\"status\":\"rejected\",\"reason\":\"exhausted\",\"state\":{\"primary\":true,\"reverse\":false}}", .path = "primary" },
+        .{ .observation = "{\"status\":\"rejected\",\"reason\":\"exhausted\",\"state\":{\"primary\":false,\"reverse\":true}}", .path = "reverse" },
+    };
+    for (actuals) |case| {
+        var replay = try Replay.start(&bundle.module, testing.allocator, "Assignment");
+        defer replay.deinit();
+        try replay.begin(.init, "[]");
+        try expectReplayKind(&replay, .init, initialized, "matched");
+        try replay.begin(.action, fallback);
+        if (case.path) |path| {
+            const bytes = try replay.finish(.action, case.observation);
+            defer testing.allocator.free(bytes);
+            const verdict = try codec.parse(scratch, bytes);
+            try testing.expectEqualStrings("field_mismatch", (try codec.field(verdict, "kind")).string);
+            const field_path = (try codec.field(verdict, "field_path")).array.items;
+            try testing.expectEqual(1, field_path.len);
+            try testing.expectEqualStrings(path, field_path[0].string);
+            try testing.expectEqual(false, (try codec.field(verdict, "expected")).bool);
+            try testing.expectEqual(true, (try codec.field(verdict, "actual")).bool);
+        } else {
+            try expectReplayKind(&replay, .action, case.observation, "matched");
+            try replay.begin(.action, assign);
+            try expectReplayKind(&replay, .action, initialized, "matched");
+        }
+    }
+}
+
+fn expectContains(input: []const u8, expected: []const u8) !void {
+    try testing.expect(std.mem.find(u8, input, expected) != null);
+}
+
+test "replay owns the cleanup state of a matched later choice" {
+    const fixture = @embedFile("fixtures/rejected_successor.saul");
+    const implement = std.mem.indexOf(u8, fixture, "implement Assignment").?;
+    const law = std.mem.indexOf(u8, fixture, "law :fallback_reason").?;
+    const law_proof = std.mem.indexOf(u8, fixture, "proof :fallback_reason").?;
+    const declared = try std.mem.concat(testing.allocator, u8, &.{ fixture[0..implement], fixture[law..law_proof] });
+    defer testing.allocator.free(declared);
+    const cleanup = "reject :exhausted, self.with(primary: false, reverse: false)";
+    const choice = "choose\n        reject :exhausted\n      or\n        " ++ cleanup ++ "\n      end";
+    const implementation = try std.mem.replaceOwned(u8, testing.allocator, fixture[implement..law], cleanup, choice);
+    defer testing.allocator.free(implementation);
+    const proved = try std.mem.concat(testing.allocator, u8, &.{ "require \"LAWS\"\n", implementation, fixture[law_proof..] });
+    defer testing.allocator.free(proved);
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", declared, "PROOF", proved);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+
+    var replay = try saul.conformance.replay.Session.start(&bundle.module, testing.allocator, "Assignment");
+    defer replay.deinit();
+    const initialized = "{\"status\":\"accepted\",\"state\":{\"primary\":true,\"reverse\":true}}";
+    try replay.begin(.init, "[]");
+    try expectReplayKind(&replay, .init, initialized, "matched");
+    try replay.begin(.action, "{\"name\":\"fallback\",\"args\":[]}");
+    try expectReplayKind(&replay, .action, "{\"status\":\"rejected\",\"reason\":\"exhausted\",\"state\":{\"primary\":false,\"reverse\":false}}", "matched");
+    try replay.begin(.action, "{\"name\":\"assign\",\"args\":[]}");
+    try expectReplayKind(&replay, .action, initialized, "matched");
+}
+
+test "typed nested rejection results round-trip the hidden successor" {
+    const source =
+        "record Envelope(T)\n" ++
+        "  result: StepResult(T)\n" ++
+        "end\n" ++
+        "record Sample\n" ++
+        "  wrapped: Envelope(Nat)\n" ++
+        "end\n";
+    var bundle = try Bundle.compileSingle(testing.allocator, "outcome.saul", source);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    const type_id = for (bundle.module.types.items, 0..) |ty, index| {
+        if (std.mem.eql(u8, bundle.module.interner.get(ty.name), "Sample"))
+            break @as(saul.ir.core.TypeId, @fromBackingInt(@intCast(index)));
+    } else return error.MissingSample;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const wire = "{\"wrapped\":{\"result\":{\"$variant\":\"rejected\",\"$args\":[{\"$sym\":\"exhausted\"},12]}}}";
+    const decoded = try codec.decodeValue(&bundle.module, scratch, type_id, try codec.parse(scratch, wire));
+    var output: std.Io.Writer.Allocating = .init(scratch);
+    var json: std.json.Stringify = .{ .writer = &output.writer };
+    try codec.writeValue(&json, &bundle.module, scratch, decoded);
+    try testing.expectEqualStrings(wire, output.written());
+}

@@ -62,6 +62,7 @@ pub fn bootstrap(module: *core.CoreModule) std.mem.Allocator.Error!void {
     try addGenericPredicate(module, "StepResult.accepted?", "S", n.bool, n.step_result_decl);
     try addGenericPredicate(module, "StepResult.rejected?", "S", n.bool, n.step_result_decl);
 
+    try addTransitionHelpers(module);
     try addNatLaws(module, n.nat);
 }
 
@@ -130,6 +131,32 @@ fn addGenericPredicate(module: *core.CoreModule, name_text: []const u8, param_te
         .params = try allocator.dupe(core.Param, &.{.{ .name = try module.intern("value"), .ty = applied_type }}),
         .result = result,
         .type_params = try allocator.dupe(core.TypeParam, &.{.{ .name = param_name }}),
+        .role = .prelude,
+    });
+}
+
+fn addTransitionHelpers(module: *core.CoreModule) std.mem.Allocator.Error!void {
+    const allocator = module.allocator();
+    const parameter: GenericType = .{ .parameter = 0 };
+    const state_type = try materializeType(module, parameter);
+    const step_result = try materializeType(module, .{ .application = .{ .decl_name = "StepResult", .args = &.{parameter} } });
+    const optional_state = try materializeType(module, .{ .application = .{ .decl_name = "Option", .args = &.{parameter} } });
+    const type_params = try allocator.dupe(core.TypeParam, &.{.{ .name = try module.intern("S") }});
+    _ = try module.addSignature(.{
+        .name = try module.intern(core.step_reject_successor_fn),
+        .params = try allocator.dupe(core.Param, &.{
+            .{ .name = try module.intern("reason"), .ty = try materializeType(module, .{ .builtin = .symbol }) },
+            .{ .name = try module.intern("state"), .ty = state_type },
+        }),
+        .type_params = type_params,
+        .result = step_result,
+        .role = .prelude,
+    });
+    _ = try module.addSignature(.{
+        .name = try module.intern(core.step_result_successor_fn),
+        .params = try allocator.dupe(core.Param, &.{.{ .name = try module.intern("transition"), .ty = step_result }}),
+        .type_params = type_params,
+        .result = optional_state,
         .role = .prelude,
     });
 }

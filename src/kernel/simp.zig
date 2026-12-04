@@ -18,6 +18,7 @@ pub const Term = union(enum) {
     conditional: struct { condition: *Formula, yes: *Term, no: *Term },
     opaque_expr: core.ExprId,
     choice_selector: struct { id: usize, first: ?Span, remaining: ?Span },
+    fresh_value: usize,
 };
 pub const Formula = union(enum) {
     truth: bool,
@@ -39,6 +40,7 @@ pub const Context = struct {
     fuel: usize = 20_000,
     proof_budget: usize = 4_096,
     next_choice_selector: usize = 0,
+    next_fresh_value: usize = 0,
     choice_failure_span: ?Span = null,
 
     pub fn init(module: *const core.CoreModule, allocator: std.mem.Allocator) Context {
@@ -91,6 +93,11 @@ pub const Context = struct {
         return self.allocTerm(.{ .call = .{ .name = signature.name, .args = try self.allocator.dupe(*Term, args) } });
     }
 
+    pub fn makeFreshValue(self: *Context) std.mem.Allocator.Error!*Term {
+        const value = try self.allocTerm(.{ .fresh_value = self.next_fresh_value });
+        self.next_fresh_value += 1;
+        return value;
+    }
     pub fn makeVariable(self: *Context, name: core.SymId) std.mem.Allocator.Error!*Term { return self.allocTerm(.{ .variable = name }); }
     pub fn makeConstructor(self: *Context, name: core.SymId, args: []*Term) std.mem.Allocator.Error!*Term {
         const text = self.module.interner.get(name);
@@ -323,9 +330,11 @@ pub const Context = struct {
                     return if (matches and node.fields.len == 0) .matched else .missed;
                 }
                 if (subject.* != .ctor) return .unknown;
-                if (subject.ctor.name != node.name or subject.ctor.args.len != node.fields.len) return .missed;
+                const constructor = self.module.interner.get(node.name);
+                if (subject.ctor.name != node.name or core.constructorPatternArity(constructor, subject.ctor.args.len) != node.fields.len)
+                    return .missed;
                 const old_len = self.bindings.items.len;
-                for (node.fields, subject.ctor.args) |child, value| {
+                for (node.fields, subject.ctor.args[0..node.fields.len]) |child, value| {
                     const result = try self.matchPattern(child, value, depth + 1);
                     if (result != .matched) {
                         self.bindings.shrinkRetainingCapacity(old_len);
@@ -348,7 +357,12 @@ pub const Context = struct {
             if (std.mem.eql(u8, name, "Bool.or") and args[0].* == .boolean and !args[0].boolean) return args[1];
             if (std.mem.eql(u8, name, "Bool.or") and args[1].* == .boolean and !args[1].boolean) return args[0];
         }
-        if (std.mem.eql(u8, name, "StepResult.accepted?") or std.mem.eql(u8, name, "StepResult.rejected?")) {
+        if (std.mem.eql(u8, name, core.step_reject_successor_fn) and args.len == 2) {
+            const rejected = self.module.interner.find("StepResult.rejected").?;
+            return self.allocTerm(.{ .ctor = .{ .name = rejected, .args = try self.allocator.dupe(*Term, args) } });
+        }
+        const successor = std.mem.eql(u8, name, core.step_result_successor_fn);
+        if (successor or std.mem.eql(u8, name, "StepResult.accepted?") or std.mem.eql(u8, name, "StepResult.rejected?")) {
             if (args.len == 1 and args[0].* == .conditional) {
                 const yes = try self.reduceBuiltin(null, name, &.{args[0].conditional.yes});
                 const no = try self.reduceBuiltin(null, name, &.{args[0].conditional.no});
@@ -356,6 +370,19 @@ pub const Context = struct {
             }
             if (args.len == 1 and args[0].* == .ctor) {
                 const constructor = self.module.interner.get(args[0].ctor.name);
+                if (successor) {
+                    const values = args[0].ctor.args;
+                    if (core.stepResultSuccessorIndex(constructor, values.len)) |index| {
+                        return self.allocTerm(.{ .ctor = .{
+                            .name = self.module.interner.find("Option.some").?,
+                            .args = values[index..][0..1],
+                        } });
+                    }
+                    return self.allocTerm(.{ .ctor = .{
+                        .name = self.module.interner.find("Option.none").?,
+                        .args = &.{},
+                    } });
+                }
                 const accepted = std.mem.endsWith(u8, constructor, "accepted");
                 return self.allocTerm(.{ .boolean = if (std.mem.eql(u8, name, "StepResult.accepted?")) accepted else !accepted });
             }
@@ -760,6 +787,7 @@ fn renderTerm(module: *const core.CoreModule, allocator: std.mem.Allocator, out:
             try renderTerm(module, allocator, out, node.no.*, depth + 1);
         },
         .choice_selector => |choice| try appendFmt(allocator, out, "choose#{d}", .{choice.id}),
+        .fresh_value => |id| try appendFmt(allocator, out, "<arbitrary#{d}>", .{id}),
         .opaque_expr => |id| try appendFmt(allocator, out, "<opaque#{d}>", .{@intFromEnum(id)}),
     }
 }
@@ -844,6 +872,7 @@ fn termEql(a: Term, b: Term) bool {
         // Unsupported expressions may capture different symbolic substitutions
         // while sharing one source node. Never use source ID equality as proof.
         .choice_selector => |choice| choice.id == b.choice_selector.id,
+        .fresh_value => |id| id == b.fresh_value,
         .opaque_expr => false,
     };
 }

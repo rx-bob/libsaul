@@ -32,6 +32,7 @@ static void replay_account_test(void) {
         "  field balance: Nat\n"
         "  init(initial: Nat)\n"
         "  action deposit(amount: Nat)\n"
+        "  action clear()\n"
         "end\n";
     static const char proof[] =
         "require \"LAWS\"\n"
@@ -43,16 +44,23 @@ static void replay_account_test(void) {
         "  on deposit(amount: Nat) do\n"
         "    self.with(balance: self.balance + amount)\n"
         "  end\n"
+        "  on clear() do\n"
+        "    reject :cleared, self.with(balance: 0)\n"
+        "  end\n"
         "end\n";
     static const char deposit[] = "{\"name\":\"deposit\",\"args\":[1]}";
+    static const char clear[] = "{\"name\":\"clear\",\"args\":[]}";
+    static const char cleared[] = "{\"status\":\"rejected\",\"reason\":\"cleared\",\"state\":{\"balance\":0}}";
     static const char observed_two[] = "{\"status\":\"accepted\",\"state\":{\"balance\":2}}";
     static const char *replies[] = {
         "{\"ok\":true,\"kind\":\"matched\",\"action\":\"init\",\"field_path\":[],\"expected\":null,\"actual\":null}",
         "{\"ok\":true,\"kind\":\"matched\",\"action\":\"deposit\",\"field_path\":[],\"expected\":null,\"actual\":null}",
         "{\"ok\":true,\"kind\":\"field_mismatch\",\"action\":\"deposit\",\"field_path\":[\"balance\"],\"expected\":3,\"actual\":4}",
+        "{\"ok\":true,\"kind\":\"matched\",\"action\":\"clear\",\"field_path\":[],\"expected\":null,\"actual\":null}",
     };
     SaulBundle *bundle = saul_bundle_compile(input("LAWS"), input(laws), input("PROOF"), input(proof));
     assert(bundle);
+    expect_and_free(saul_machine_step(bundle, input("Account"), input("{\"balance\":11}"), input(clear)), cleared);
     assert(saul_replay_start(bundle, input("Unknown")) == NULL);
     assert(saul_coverage_start(bundle, input("Unknown")) == NULL);
     SaulCoverage *coverage = saul_coverage_start(bundle, input("Account"));
@@ -79,6 +87,8 @@ static void replay_account_test(void) {
         {1, false, deposit, "{\"status\":\"accepted\",\"state\":{\"balance\":11}}", 1},
         {2, true, "[0]", "{\"status\":\"rejected\",\"reason\":\"below_minimum\"}", 0},
         {0, false, deposit, "{\"status\":\"accepted\",\"state\":{\"balance\":4}}", 2},
+        {1, false, clear, cleared, 3},
+        {1, false, deposit, "{\"status\":\"accepted\",\"state\":{\"balance\":1}}", 1},
     };
     for (size_t i = 0; i < sizeof(transitions) / sizeof(*transitions); ++i) {
         SaulReplay *replay = sessions[transitions[i].session];
