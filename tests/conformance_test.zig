@@ -1602,10 +1602,73 @@ test "coverage witnesses enumerate bounded initialization and action endpoints" 
     try expectContains(output.written(), "\"args\":[-2]");
 }
 
-test "router actions use the live pre-effect world and reject supplied projections" {
+test "router calls preserve live-world transitions across single-line and multiline proofs" {
+    const router_proof = @embedFile("fixtures/ProviderQuotaRouter.proof.saul");
+    const call_formats = [_]struct { single_line: []const u8, multiline: []const u8 }{
+        .{
+            .single_line = "ProviderQuotaRouterWorld.new(first_owned: true, second_owned: true, first_ttl: Map.new(t1: 7, t2: 0, t3: 0), second_ttl: Map.new(t1: 0, t2: 7, t3: 0), first_used: 30, second_used: 29)",
+            .multiline =
+            \\ProviderQuotaRouterWorld.new(
+            \\      first_owned: true,
+            \\      second_owned: true,
+            \\      first_ttl: Map.new(
+            \\        t1: 7, t2: 0, t3: 0
+            \\      ),
+            \\      second_ttl: Map.new(t1: 0, t2: 7, t3: 0),
+            \\      first_used: 30,
+            \\      second_used: 29
+            \\    )
+            ,
+        },
+        .{
+            .single_line = "self.with(first_ttl: self.tick(self.first_ttl), second_ttl: self.tick(self.second_ttl), first_used: self.first_used - self.released(self.first_ttl), second_used: self.second_used - self.released(self.second_ttl))",
+            .multiline =
+            \\self.with(
+            \\      first_ttl: self.tick(
+            \\        self.first_ttl
+            \\      ),
+            \\      second_ttl: self.tick(self.second_ttl),
+            \\      first_used: self.first_used - self.released(self.first_ttl),
+            \\      second_used: self.second_used - self.released(self.second_ttl)
+            \\    )
+            ,
+        },
+        .{
+            .single_line = "self.with(primary: self.put(self.primary, topic, account), reverse: self.put(self.reverse, topic, account))",
+            .multiline =
+            \\self.with(
+            \\      primary: self.put(self.primary, topic, account),
+            \\      reverse: self.put(self.reverse, topic, account)
+            \\    )
+            ,
+        },
+        .{
+            .single_line = "self.with(second_ttl: self.second_ttl.updated(topic, 7), second_used: self.second_used + 1)",
+            .multiline =
+            \\self.with(
+            \\          second_ttl: self.second_ttl.updated(
+            \\            topic, 7
+            \\          ),
+            \\          second_used: self.second_used + 1
+            \\        )
+            ,
+        },
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var formatted: []const u8 = router_proof;
+    for (call_formats) |format| {
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, formatted, format.single_line));
+        formatted = try std.mem.replaceOwned(u8, arena.allocator(), formatted, format.single_line, format.multiline);
+    }
+
+    try expectRouterTransitions("ProviderQuotaRouter.proof.saul", router_proof);
+    try expectRouterTransitions("ProviderQuotaRouter.formatted.proof.saul", formatted);
+}
+
+fn expectRouterTransitions(proof_path: []const u8, proof_source: []const u8) !void {
     const laws_source = @embedFile("fixtures/ProviderQuotaRouter.laws.saul");
-    const proof_source = @embedFile("fixtures/ProviderQuotaRouter.proof.saul");
-    var bundle = try Bundle.compile(testing.allocator, "ProviderQuotaRouter.laws.saul", laws_source, "ProviderQuotaRouter.proof.saul", proof_source);
+    var bundle = try Bundle.compile(testing.allocator, "ProviderQuotaRouter.laws.saul", laws_source, proof_path, proof_source);
     defer bundle.deinit();
     try testing.expect(try saul.verify(&bundle, testing.io));
     var replay = try saul.conformance.replay.Session.start(&bundle.module, testing.allocator, "ProviderQuotaRouter");
@@ -1630,6 +1693,12 @@ test "router actions use the live pre-effect world and reject supplied projectio
         }
     }
     try replay.begin(.action, "{\"name\":\"route\",\"args\":[" ++ t1 ++ "]}");
+    const first_ttl = try replay.readWorld("first_ttl");
+    defer testing.allocator.free(first_ttl);
+    try testing.expectEqualStrings("{\"ok\":true,\"value\":{\"t1\":0,\"t2\":0,\"t3\":0}}", first_ttl);
+    const first_used = try replay.readWorld("first_used");
+    defer testing.allocator.free(first_used);
+    try testing.expectEqualStrings("{\"ok\":true,\"value\":29}", first_used);
     const effect = try replay.callEffect("{\"name\":\"provider_query\",\"args\":[" ++ second_account ++ "," ++ t1 ++ "]}");
     defer testing.allocator.free(effect);
     try expectContains(effect, "\"$variant\":\"ok\",\"$args\":[0]");

@@ -129,3 +129,64 @@ test "Flavor B machine and implementation parse receiver calls guards and with u
     try std.testing.expectEqual(ast_mod.Kind.machine_decl, ast.get(ast.child(ast.root, 0).?).kind);
     try std.testing.expectEqual(ast_mod.Kind.implement_decl, ast.get(ast.child(ast.root, 1).?).kind);
 }
+
+test "call argument newlines preserve argument grouping and statement boundaries" {
+    const source =
+        \\def sample() : Bool
+        \\  outer(
+        \\    empty(
+        \\    )
+        \\    ,
+        \\    named: Record.new(
+        \\      value: true,
+        \\    )
+        \\  )
+        \\  false; true
+        \\end
+        \\def next() : Bool
+        \\  true
+        \\end
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = parser_mod.Parser.init(arena.allocator(), source_id, source);
+    const ast = try parser.parse();
+    try std.testing.expectEqual(@as(usize, 0), ast.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 2), ast.childIds(ast.root).len);
+
+    const definition = ast.child(ast.root, 0).?;
+    const body = ast.childIds(definition)[ast.childIds(definition).len - 1];
+    try std.testing.expectEqual(@as(usize, 3), ast.childIds(body).len);
+    const outer = ast.child(ast.child(body, 0).?, 0).?;
+    try std.testing.expectEqual(ast_mod.Kind.call, ast.get(outer).kind);
+    try std.testing.expectEqual(@as(usize, 3), ast.childIds(outer).len);
+    const empty = ast.child(outer, 1).?;
+    try std.testing.expectEqual(ast_mod.Kind.call, ast.get(empty).kind);
+    try std.testing.expectEqual(@as(usize, 1), ast.childIds(empty).len);
+    const named = ast.child(outer, 2).?;
+    try std.testing.expectEqual(ast_mod.Kind.named_arg, ast.get(named).kind);
+    try std.testing.expectEqualStrings("named", ast.get(named).name);
+    const nested = ast.child(named, 0).?;
+    try std.testing.expectEqual(ast_mod.Kind.record_new, ast.get(nested).kind);
+    try std.testing.expectEqual(@as(usize, 2), ast.childIds(nested).len);
+}
+
+test "call argument newlines diagnose missing delimiters and reject semicolons" {
+    const cases = [_]struct { body: []const u8, offending: []const u8 }{
+        .{ .body = "call(\n  1\n  omitted_comma: 2\n)\nend\n", .offending = "omitted_comma" },
+        .{ .body = "call(\n  1;\n  2\n)\nend\n", .offending = ";" },
+        .{ .body = "call(\n  1\nend\n", .offending = "end" },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const prefix = "def sample() : Bool\n  ";
+        const source = try std.mem.concat(arena.allocator(), u8, &.{ prefix, case.body });
+        var parser = parser_mod.Parser.init(arena.allocator(), source_id, source);
+        const ast = try parser.parse();
+        try std.testing.expect(ast.errors.items.len > 0);
+        const diagnostic = ast.errors.items[0];
+        try std.testing.expectEqualStrings("expected ')' after arguments", diagnostic.message);
+        try std.testing.expectEqualStrings(case.offending, source[diagnostic.span.start..diagnostic.span.end]);
+    }
+}

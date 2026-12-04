@@ -575,6 +575,7 @@ pub const Parser = struct {
 
     fn parseArguments(self: *Parser) ![]const NodeId {
         _ = self.advance();
+        self.skipNewlines();
         var args: std.ArrayListUnmanaged(NodeId) = .empty;
         while (self.current.kind != .r_paren and self.current.kind != .eof) {
             if (self.current.kind == .identifier and self.lookahead.kind == .colon) {
@@ -583,8 +584,10 @@ pub const Parser = struct {
                 const value = try self.parseExpression(0);
                 try args.append(self.allocator, try self.node(.named_arg, self.join(name.span, self.ast.get(value).span), name.lexeme, "", &.{value}));
             } else try args.append(self.allocator, try self.parseExpression(0));
+            self.skipNewlines();
             if (self.current.kind != .comma) break;
             _ = self.advance();
+            self.skipNewlines();
         }
         _ = try self.expect(.r_paren, "expected ')' after arguments");
         return args.items;
@@ -827,6 +830,10 @@ pub const Parser = struct {
 
     fn skipSeparators(self: *Parser) void {
         while (self.current.kind == .newline or self.current.kind == .semicolon) _ = self.advance();
+    }
+
+    fn skipNewlines(self: *Parser) void {
+        while (self.current.kind == .newline) _ = self.advance();
     }
 
     fn recoverTopLevel(self: *Parser) void {
