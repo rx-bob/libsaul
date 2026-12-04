@@ -66,9 +66,11 @@ SaulBytes saul_machine_generate_traces(
  * Every successful begin returns ok:true and requires a matching finish. Init
  * also returns state_fields, an array of the declared state field names.
  * Finish observes {"status":"accepted","state":{...}} with all named state fields,
- * {"status":"rejected","reason":"..."} with an optional reason, or
- * {"status":"host_crash"} for a host failure. A supplied rejection reason must
- * match exactly.
+ * {"status":"rejected","reason":"...","state":{...}} for a rejected action,
+ * {"status":"rejected","reason":"..."} for a rejected init, or
+ * {"status":"host_crash"} for a host failure. The reason must match exactly.
+ * Omitting a reason yields a reason mismatch when the model rejects. A
+ * rejected action must report state, which must match the pre-action state.
  *
  * Finish returns an object with ok:true, kind, action ("init" during
  * initialization), field_path, expected and actual. Field path is an array of

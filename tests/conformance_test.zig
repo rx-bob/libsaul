@@ -289,7 +289,7 @@ test "replay handles keep protocol state and exact integers independent" {
 
     try left.begin(.action, deposit);
     try right.begin(.action, zero);
-    try expectReplayKind(&right, .action, "{\"status\":\"rejected\",\"reason\":\"zero_deposit\"}", "matched");
+    try expectReplayKind(&right, .action, "{\"status\":\"rejected\",\"reason\":\"zero_deposit\",\"state\":{\"balance\":0,\"frozen\":false,\"min_balance\":0}}", "matched");
     try expectReplayKind(&left, .action, "{\"status\":\"accepted\",\"state\":{\"balance\":18446744073709551616,\"min_balance\":0,\"frozen\":false}}", "matched");
     try testing.expectError(error.InvalidReplayOrder, right.finish(.action, initial));
     try right.begin(.action, deposit);
@@ -337,7 +337,7 @@ test "replay reports status and reason divergence separately" {
         },
         .{
             .observation = "{\"status\":\"rejected\"}",
-            .reply = "{\"ok\":true,\"kind\":\"matched\",\"action\":\"init\",\"field_path\":[],\"expected\":null,\"actual\":null}",
+            .reply = "{\"ok\":true,\"kind\":\"reason_mismatch\",\"action\":\"init\",\"field_path\":[\"reason\"],\"expected\":\"below_minimum\",\"actual\":null}",
         },
     };
     for (cases) |case| {
@@ -542,8 +542,9 @@ test "only finished normal replay actions credit coverage and field variation" {
     try testing.expectEqual(0, coverage.branches.count());
     try testing.expectError(error.InvalidValue, normal.finish(.action, "{\"status\":\"accepted\",\"state\":{}}"));
     try testing.expectEqual(0, coverage.branches.count());
-    try expectReplayKind(&normal, .action, "{\"status\":\"rejected\",\"reason\":\"zero_deposit\"}", "matched");
+    try expectReplayKind(&normal, .action, "{\"status\":\"rejected\",\"reason\":\"zero_deposit\",\"state\":{\"balance\":10,\"min_balance\":0,\"frozen\":false}}", "matched");
     try testing.expectEqualSlices(u64, &.{ 1, 0, 0 }, coverage.action_counts);
+    try testing.expectEqual(1, coverage.snapshots);
     try testing.expectEqual(0, independent.branches.count());
     try testing.expectEqualSlices(u64, &.{ 0, 0, 0 }, independent.action_counts);
 
@@ -553,8 +554,8 @@ test "only finished normal replay actions credit coverage and field variation" {
     try expectReplayKind(&normal, .action, eleven, "field_mismatch");
     try testing.expectError(error.ReplayTerminated, normal.begin(.action, freeze));
     try testing.expectEqualSlices(u64, &.{ 3, 0, 0 }, coverage.action_counts);
-    try testing.expectEqual(2, coverage.snapshots);
-    try testing.expect(!coverage.fields[0].varied);
+    try testing.expectEqual(3, coverage.snapshots);
+    try testing.expect(coverage.fields[0].varied);
 
     {
         var replay = try Replay.startCovered(&bundle.module, testing.allocator, &coverage, .normal);
@@ -575,7 +576,7 @@ test "only finished normal replay actions credit coverage and field variation" {
         try expectReplayKind(&replay, .action, "{\"status\":\"accepted\",\"state\":{\"balance\":10,\"min_balance\":0,\"frozen\":true}}", "matched");
     }
     try testing.expectEqualSlices(u64, &.{ 4, 0, 0 }, coverage.action_counts);
-    try testing.expectEqual(3, coverage.snapshots);
+    try testing.expectEqual(4, coverage.snapshots);
     try testing.expect(coverage.fields[0].varied);
     try testing.expect(!coverage.fields[2].varied);
 

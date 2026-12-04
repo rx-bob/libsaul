@@ -352,9 +352,13 @@ fn parseNumber(json: std.json.Value, natural: bool, allocator: std.mem.Allocator
     return if (natural) .{ .big_nat = number.toConst() } else .{ .big_int = number.toConst() };
 }
 
-pub const Observation = union(enum) { accepted: Value, rejected: ?[]const u8, host_crash };
+pub const Observation = union(enum) {
+    accepted: Value,
+    rejected: struct { reason: ?[]const u8, state: ?Value },
+    host_crash,
+};
 
-pub fn decodeObservation(module: *ir.CoreModule, allocator: std.mem.Allocator, info: ir.MachineMetadata, json: std.json.Value) Error!Observation {
+pub fn decodeObservation(module: *ir.CoreModule, allocator: std.mem.Allocator, info: ir.MachineMetadata, json: std.json.Value, action: bool) Error!Observation {
     const status = try field(json, "status");
     if (status != .string) return error.InvalidValue;
     if (std.mem.eql(u8, status.string, "accepted")) {
@@ -366,12 +370,14 @@ pub fn decodeObservation(module: *ir.CoreModule, allocator: std.mem.Allocator, i
     }
     if (std.mem.eql(u8, status.string, "rejected")) {
         const reason = json.object.get("reason");
-        if (json.object.count() != (if (reason == null) @as(usize, 1) else 2)) return error.InvalidValue;
-        if (reason) |value| {
-            if (value != .string) return error.InvalidValue;
-            return .{ .rejected = value.string };
-        }
-        return .{ .rejected = null };
+        const state = json.object.get("state");
+        if ((state != null) != action) return error.InvalidValue;
+        const expected_count: usize = 1 + @as(usize, @intFromBool(reason != null)) + @as(usize, @intFromBool(action));
+        if (json.object.count() != expected_count) return error.InvalidValue;
+        return .{ .rejected = .{
+            .reason = if (reason) |value| if (value == .string) value.string else return error.InvalidValue else null,
+            .state = if (state) |value| try decodeValue(module, allocator, info.state_type, value) else null,
+        } };
     }
     return error.InvalidValue;
 }

@@ -64,14 +64,20 @@ pub const Run = struct {
     /// The verdict may still report a divergence. The observed value is used
     /// solely for variation and never becomes the model successor.
     pub fn observe(self: *Run, action: ir.SymId, branches: []const eval.Branch, observation: codec.Observation) codec.Error!void {
-        if (observation == .host_crash) return;
+        const snapshot = switch (observation) {
+            .accepted => |state| state,
+            .rejected => |rejected| rejected.state,
+            .host_crash => return,
+        };
         const index = for (self.actions, 0..) |candidate, index| {
             if (candidate.name == action) break index;
         } else return error.InvalidValue;
         try self.branches.ensureUnusedCapacity(self.allocator, branches.len);
-        if (observation == .accepted and self.first == null) {
-            errdefer _ = self.first_memory.reset(.free_all);
-            self.first = try observation.accepted.clone(&self.first_memory);
+        if (self.first == null) {
+            if (snapshot) |state| {
+                errdefer _ = self.first_memory.reset(.free_all);
+                self.first = try state.clone(&self.first_memory);
+            }
         }
 
         self.action_counts[index] +|= 1;
@@ -81,11 +87,11 @@ pub const Run = struct {
             hit.value_ptr.* +|= 1;
         }
 
-        if (observation == .accepted) {
+        if (snapshot) |state| {
             self.snapshots +|= 1;
             const first = self.first.?;
             for (self.fields) |*field| {
-                field.varied = field.varied or !first.field(field.name).?.eql(observation.accepted.field(field.name).?);
+                field.varied = field.varied or !first.field(field.name).?.eql(state.field(field.name).?);
             }
         }
     }

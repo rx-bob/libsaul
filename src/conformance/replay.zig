@@ -115,10 +115,10 @@ pub const Session = struct {
         var memory = Arena.init(self.allocator);
         defer memory.deinit();
         const scratch = memory.allocator();
-        const observation = try codec.decodeObservation(self.module, scratch, self.machine, try codec.parse(scratch, input));
+        const observation = try codec.decodeObservation(self.module, scratch, self.machine, try codec.parse(scratch, input), operation == .action);
         const name = if (pending.action) |id| codec.shortName(self.module.interner.get(id)) else "init";
         var verdict: Verdict = .{ .action = name };
-        try verdict.compare(self.module, scratch, pending.expected, observation);
+        try verdict.compare(self.module, scratch, pending.expected, observation, self.state);
         const bytes = try verdict.encode(self.module, self.allocator);
         errdefer self.allocator.free(bytes);
         if (self.purpose == .normal) {
@@ -158,7 +158,7 @@ const Verdict = struct {
     expected: Evidence = .none,
     actual: Evidence = .none,
 
-    fn compare(self: *Verdict, module: *const ir.CoreModule, scratch: Allocator, expected: codec.Outcome, actual: codec.Observation) Error!void {
+    fn compare(self: *Verdict, module: *const ir.CoreModule, scratch: Allocator, expected: codec.Outcome, actual: codec.Observation, pre_state: ?Value) Error!void {
         if (actual == .host_crash) {
             self.kind = .host_crash;
             try self.path.append(scratch, .{ .field = "status" });
@@ -173,13 +173,16 @@ const Verdict = struct {
             .accepted => |state| {
                 _ = try self.compareValue(module, scratch, state, actual.accepted);
             },
-            .rejected => |reason| if (actual.rejected) |observed| {
+            .rejected => |reason| {
+                const rejected = actual.rejected;
                 const name = module.interner.get(reason);
-                if (!std.mem.eql(u8, name, observed)) {
+                if (rejected.reason == null or !std.mem.eql(u8, name, rejected.reason.?)) {
                     self.kind = .reason_mismatch;
                     try self.path.append(scratch, .{ .field = "reason" });
                     self.expected = .{ .text = name };
-                    self.actual = .{ .text = observed };
+                    self.actual = if (rejected.reason) |observed| .{ .text = observed } else .none;
+                } else if (rejected.state) |state| {
+                    _ = try self.compareValue(module, scratch, pre_state.?, state);
                 }
             },
         }
