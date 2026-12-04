@@ -39,6 +39,15 @@ pub fn bootstrap(module: *core.CoreModule) std.mem.Allocator.Error!void {
         .{ .name = "StepResult.accepted", .fields = &.{.{ .name = "state", .ty = .{ .parameter = 0 } }} },
         .{ .name = "StepResult.rejected", .fields = &.{.{ .name = "reason", .ty = .{ .builtin = .symbol } }} },
     });
+    _ = try module.addTypeDecl(.{
+        .name = try module.intern("Map"),
+        .kind = .record,
+        .params = try module.allocator().dupe(core.TypeParam, &.{
+            .{ .name = try module.intern("K") },
+            .{ .name = try module.intern("V") },
+        }),
+        .role = .prelude,
+    });
     for (module.types.items) |*ty| {
         if (ty.kind == .application and ty.decl == null) {
             for (module.type_decls.items, 0..) |decl, index| if (decl.name == ty.name) {
@@ -251,7 +260,7 @@ fn call(module: *core.CoreModule, fn_id: core.FnId, args: []const core.ExprId) s
 test "prelude provides algebraic types operators and nat laws" {
     var module = try core.CoreModule.init(std.testing.allocator);
     defer module.deinit();
-    try std.testing.expectEqual(@as(usize, 8), module.type_decls.items.len);
+    try std.testing.expectEqual(@as(usize, 9), module.type_decls.items.len);
     try std.testing.expect(module.signatures.items.len >= 20);
     try std.testing.expectEqual(@as(usize, 10), module.laws.items.len);
     try std.testing.expectEqual(module.laws.items.len, module.proof_decls.items.len);

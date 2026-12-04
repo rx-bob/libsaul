@@ -1,0 +1,31 @@
+type Topic
+  t2
+  t1
+  t3
+end
+
+type Account
+  first
+  second
+end
+
+machine FiniteTopicRouter
+  field routing: Map(Topic, Option(Account))
+  field reverse_index: Map(Topic, Option(Account))
+  field priorities: Map(Topic, Nat)
+  init(priorities: Map(Topic, Nat))
+  action route(topic: Topic, account: Account)
+  action prioritize(priorities: Map(Topic, Nat))
+end
+
+law :read_after_write do |table: Map(Topic, Nat), key: Topic, amount: Nat|
+  table.updated(key, amount).lookup(key) == amount
+end
+
+law :unaffected_key do |table: Map(Topic, Nat), amount: Nat|
+  table.updated(Topic.t1, amount).lookup(Topic.t2) == table.lookup(Topic.t2)
+end
+
+law :distinct_keys do |table: Map(Topic, Nat), write: Topic, read: Topic, amount: Nat|
+  implies write != read, table.updated(write, amount).lookup(read) == table.lookup(read)
+end

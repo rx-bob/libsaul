@@ -51,7 +51,7 @@ test {
 test "CoreModule initializes the complete prelude" {
     var module = try ir.core.CoreModule.init(std.testing.allocator);
     defer module.deinit();
-    try std.testing.expectEqual(@as(usize, 8), module.type_decls.items.len);
+    try std.testing.expectEqual(@as(usize, 9), module.type_decls.items.len);
     try std.testing.expectEqual(@as(usize, 10), module.laws.items.len);
     try std.testing.expectEqual(module.laws.items.len, module.proof_decls.items.len);
     try std.testing.expect(module.signatures.items.len >= 20);

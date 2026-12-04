@@ -113,6 +113,11 @@ const Checker = struct {
                 const declaration = self.module.type_decls.items[decl_index];
                 if (node.type_args.len != declaration.params.len)
                     try self.errorAt(span, "generic type '{s}' expects {d} type argument(s), got {d}", .{ self.symbol(node.name), declaration.params.len, node.type_args.len });
+                if (core.mapType(self.module, ty)) |map| {
+                    if (core.mapKeys(self.module, map.key) == null) {
+                        try self.errorAt(span, "Map requires a nonempty payload-free sum key type", .{});
+                    }
+                }
                 for (node.type_args) |arg| try self.checkType(arg, parameter_count, span);
             },
             else => {},
@@ -258,6 +263,28 @@ const Checker = struct {
     }
 
     fn inferRecordInit(self: *Checker, record_type: TypeId, values: []const core.FieldValue, locals: *std.ArrayList(Binding), type_parameter_count: usize, span: ?@import("../ir/span.zig").Span) std.mem.Allocator.Error!?TypeId {
+        if (core.mapType(self.module, record_type)) |map| {
+            const keys = core.mapKeys(self.module, map.key) orelse {
+                try self.errorAt(span, "Map requires a nonempty payload-free sum key type", .{});
+                return null;
+            };
+            for (values, 0..) |value, index| {
+                if (self.containsField(values[0..index], value.name)) {
+                    try self.errorAt(span, "duplicate map key '{s}'", .{self.symbol(value.name)});
+                }
+                for (keys) |key| {
+                    if (core.mapKeyName(self.module, key.name) == value.name) break;
+                } else try self.errorAt(span, "unknown map key '{s}'", .{self.symbol(value.name)});
+                _ = try self.infer(value.value, locals, type_parameter_count, map.value);
+            }
+            for (keys) |key| {
+                const name = core.mapKeyName(self.module, key.name) orelse continue;
+                if (!self.containsField(values, name)) {
+                    try self.errorAt(span, "missing map key '{s}'", .{self.symbol(name)});
+                }
+            }
+            return record_type;
+        }
         const type_index = @backingInt(record_type);
         if (type_index >= self.module.types.items.len) {
             try self.errorAt(span, "invalid record type", .{});
@@ -353,9 +380,12 @@ const Checker = struct {
         if (args.len != sig.params.len) try self.errorAt(span, "function '{s}' expects {d} argument(s), got {d}", .{ self.symbol(sig.name), sig.params.len, args.len });
         const substitutions = try self.allocator.alloc(?TypeId, sig.type_params.len);
         @memset(substitutions, null);
+        const name = self.symbol(sig.name);
+        const map_call = std.mem.startsWith(u8, name, core.map_lookup_prefix) or std.mem.startsWith(u8, name, core.map_update_prefix);
         for (args, 0..) |arg, i| {
-            const actual = try self.infer(arg, locals, type_parameter_count, null) orelse continue;
-            if (i < sig.params.len) try self.unifyFunction(sig.params[i].ty, actual, substitutions, span);
+            const expected = if (map_call and i < sig.params.len) sig.params[i].ty else null;
+            const actual = try self.infer(arg, locals, type_parameter_count, expected) orelse continue;
+            if (i < sig.params.len and !map_call) try self.unifyFunction(sig.params[i].ty, actual, substitutions, span);
         }
         for (substitutions, 0..) |replacement, i| if (replacement == null) {
             try self.errorAt(span, "cannot infer type argument '{s}' for function '{s}'", .{ self.symbol(sig.type_params[i].name), self.symbol(sig.name) });

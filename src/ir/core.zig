@@ -56,6 +56,36 @@ pub const ProofDecl = struct {
     role: Role,
     span: ?Span = null,
 };
+pub const map_lookup_prefix = "$map_lookup_";
+pub const map_update_prefix = "$map_update_";
+pub const MapType = struct { key: TypeId, value: TypeId };
+
+pub fn mapType(module: *const CoreModule, id: TypeId) ?MapType {
+    if (@backingInt(id) >= module.types.items.len) return null;
+    const node = module.types.items[@backingInt(id)];
+    if (node.kind != .application or node.type_args.len != 2 or
+        !std.mem.eql(u8, module.interner.get(node.name), "Map")) return null;
+    return .{ .key = node.type_args[0], .value = node.type_args[1] };
+}
+
+pub fn mapKeys(module: *const CoreModule, key: TypeId) ?[]const Constructor {
+    if (@backingInt(key) >= module.types.items.len) return null;
+    const node = module.types.items[@backingInt(key)];
+    if (node.kind != .sum) return null;
+    const id = node.decl orelse return null;
+    if (id >= module.type_decls.items.len) return null;
+    const declaration = module.type_decls.items[id];
+    if (declaration.params.len != 0 or declaration.constructors.len == 0) return null;
+    for (declaration.constructors) |ctor| if (ctor.fields.len != 0) return null;
+    return declaration.constructors;
+}
+
+pub fn mapKeyName(module: *const CoreModule, qualified: SymId) ?SymId {
+    const name = module.interner.get(qualified);
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
+    return module.interner.find(name[dot + 1 ..]);
+}
+
 pub const step_reject_successor_fn = "$reject_with_successor";
 pub const step_result_successor_fn = "$step_result_successor";
 

@@ -219,6 +219,20 @@ pub const Evaluator = struct {
     }
 
     fn record(self: *Evaluator, id: ir.TypeId, nodes: []const ir.FieldValue, scope: *std.ArrayList(Binding)) Error!Value {
+        if (ir.mapType(self.module, id)) |map| {
+            const keys = ir.mapKeys(self.module, map.key) orelse return error.InvalidExpression;
+            if (keys.len != nodes.len) return error.InvalidExpression;
+            const fields = try self.allocator.alloc(runtime.Field, keys.len);
+            for (keys, fields) |key, *out| {
+                const name = ir.mapKeyName(self.module, key.name) orelse return error.InvalidExpression;
+                for (nodes) |node| {
+                    if (node.name != name) continue;
+                    out.* = .{ .name = name, .value = try self.expression(node.value, scope) };
+                    break;
+                } else return error.InvalidExpression;
+            }
+            return .{ .record = fields };
+        }
         const index = @backingInt(id);
         if (index >= self.module.types.items.len) return error.InvalidExpression;
         const decl_id = self.module.types.items[index].decl orelse return error.InvalidExpression;
@@ -288,6 +302,19 @@ pub const Evaluator = struct {
     }
 
     fn builtin(self: *Evaluator, name: []const u8, args: []const Value) Error!Value {
+        const map_lookup = std.mem.startsWith(u8, name, ir.map_lookup_prefix);
+        if (map_lookup or std.mem.startsWith(u8, name, ir.map_update_prefix)) {
+            if (args[0] != .record or args[1] != .variant or args[1].variant.args.len != 0) return error.InvalidArgument;
+            const key = ir.mapKeyName(self.module, args[1].variant.name) orelse return error.InvalidArgument;
+            if (map_lookup) return args[0].field(key) orelse error.InvalidArgument;
+            const fields = try self.allocator.dupe(runtime.Field, args[0].record);
+            for (fields) |*entry| {
+                if (entry.name != key) continue;
+                entry.value = args[2];
+                return .{ .record = fields };
+            }
+            return error.InvalidArgument;
+        }
         if (eql(name, "Bool.not")) return .{ .boolean = !try truth(args[0]) };
         if (eql(name, "Bool.and")) return .{ .boolean = (try truth(args[0])) and (try truth(args[1])) };
         if (eql(name, "Bool.or")) return .{ .boolean = (try truth(args[0])) or (try truth(args[1])) };

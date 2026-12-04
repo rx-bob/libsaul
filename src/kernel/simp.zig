@@ -74,8 +74,8 @@ pub const Context = struct {
     pub fn trueFormula(self: *Context) std.mem.Allocator.Error!*Formula { return self.allocFormula(.{ .truth = true }); }
 
     pub fn functionCall(self: *Context, id: core.FnId, args: []*Term) std.mem.Allocator.Error!*Term {
-        const index = @intFromEnum(id);
-        if (index >= self.module.signatures.items.len) return self.allocTerm(.{ .opaque_expr = @enumFromInt(0) });
+        const index = @backingInt(id);
+        if (index >= self.module.signatures.items.len) return self.allocTerm(.{ .opaque_expr = @fromBackingInt(@intCast(0)) });
         const signature = self.module.signatures.items[index];
         if (signature.role == .prelude) return self.reduceBuiltin(null, self.module.interner.get(signature.name), args);
         for (self.module.definitions.items) |definition| {
@@ -347,7 +347,42 @@ pub const Context = struct {
         }
     }
 
+    fn mapLookup(self: *Context, name: []const u8, map: *Term, key: *Term) std.mem.Allocator.Error!*Term {
+        if (map.* == .call and map.call.args.len == 3 and
+            std.mem.startsWith(u8, self.module.interner.get(map.call.name), core.map_update_prefix))
+        {
+            const args = map.call.args;
+            const same = try self.equal(args[1], key);
+            if (same.* == .truth and same.truth) return args[2];
+            const previous = try self.mapLookup(name, args[0], key);
+            if (same.* == .truth) return previous;
+            return self.allocTerm(.{ .conditional = .{ .condition = same, .yes = args[2], .no = previous } });
+        }
+        if (map.* == .record and key.* == .ctor) {
+            if (core.mapKeyName(self.module, key.ctor.name)) |field| {
+                return self.projectField(map, field, 0);
+            }
+        }
+        const symbol = self.module.interner.find(name).?;
+        return self.allocTerm(.{ .call = .{ .name = symbol, .args = try self.allocator.dupe(*Term, &.{ map, key }) } });
+    }
+
     fn reduceBuiltin(self: *Context, expression_id: ?core.ExprId, name: []const u8, args: []const *Term) std.mem.Allocator.Error!*Term {
+        if (std.mem.startsWith(u8, name, core.map_lookup_prefix) and args.len == 2) {
+            return self.mapLookup(name, args[0], args[1]);
+        }
+        if (std.mem.startsWith(u8, name, core.map_update_prefix) and args.len == 3 and
+            args[0].* == .record and args[1].* == .ctor)
+        {
+            if (core.mapKeyName(self.module, args[1].ctor.name)) |key| {
+                const fields = try self.allocator.dupe(TermField, args[0].record);
+                for (fields) |*field| {
+                    if (field.name != key) continue;
+                    field.value = args[2];
+                    return self.allocTerm(.{ .record = fields });
+                }
+            }
+        }
         if (std.mem.eql(u8, name, "Bool.not") and args.len == 1 and args[0].* == .boolean)
             return self.allocTerm(.{ .boolean = !args[0].boolean });
         if ((std.mem.eql(u8, name, "Bool.and") or std.mem.eql(u8, name, "Bool.or")) and args.len == 2) {
@@ -459,8 +494,8 @@ pub const Context = struct {
 
     fn normalizeProp(self: *Context, id: core.PropId, depth: usize) std.mem.Allocator.Error!*Formula {
         try self.consume();
-        if (depth > 128) return self.allocFormula(.{ .atom = try self.allocTerm(.{ .opaque_expr = @enumFromInt(@intFromEnum(id)) }) });
-        const index = @intFromEnum(id);
+        if (depth > 128) return self.allocFormula(.{ .atom = try self.allocTerm(.{ .opaque_expr = @fromBackingInt(@intCast(@backingInt(id))) }) });
+        const index = @backingInt(id);
         if (index >= self.module.propositions.items.len) return self.allocFormula(.{ .truth = false });
         return switch (self.module.propositions.items[index]) {
             .eq => |pair| self.compareTerms(try self.expression(pair.lhs), try self.expression(pair.rhs), false),
@@ -471,7 +506,7 @@ pub const Context = struct {
             .not_prop => |inner| self.makeNot(try self.normalizeProp(inner, depth + 1)),
             .forall_prop => |node| blk: {
                 _ = node;
-                break :blk self.allocFormula(.{ .atom = try self.allocTerm(.{ .opaque_expr = @enumFromInt(@intFromEnum(id)) }) });
+                break :blk self.allocFormula(.{ .atom = try self.allocTerm(.{ .opaque_expr = @fromBackingInt(@intCast(@backingInt(id))) }) });
             },
             .term_bool => |expr| blk: {
                 const term = try self.expression(expr);
@@ -611,7 +646,19 @@ pub const Context = struct {
 
     fn reduceByFacts(self: *Context, formula: *Formula, depth: usize) std.mem.Allocator.Error!*Formula {
         if (depth > 128) return formula;
-        for (self.facts.items) |fact| if (formulaEql(fact.formula.*, formula.*)) return self.allocFormula(.{ .truth = fact.value });
+        for (self.facts.items) |fact| {
+            if (formulaEql(fact.formula.*, formula.*)) return self.allocFormula(.{ .truth = fact.value });
+            if (formula.* == .eq and fact.formula.* == .neq and
+                equalOperands(formula.eq.lhs, formula.eq.rhs, fact.formula.neq.lhs, fact.formula.neq.rhs))
+            {
+                return self.allocFormula(.{ .truth = !fact.value });
+            }
+            if (formula.* == .neq and fact.formula.* == .eq and
+                equalOperands(formula.neq.lhs, formula.neq.rhs, fact.formula.eq.lhs, fact.formula.eq.rhs))
+            {
+                return self.allocFormula(.{ .truth = !fact.value });
+            }
+        }
         if (formula.* == .not) {
             const inner = formula.not;
             for (self.facts.items) |fact| {
@@ -882,13 +929,18 @@ fn termsEql(a: []*Term, b: []*Term) bool {
     for (a, b) |left, right| if (!termEql(left.*, right.*)) return false;
     return true;
 }
+fn equalOperands(left: *Term, right: *Term, other_left: *Term, other_right: *Term) bool {
+    return (termEql(left.*, other_left.*) and termEql(right.*, other_right.*)) or
+        (termEql(left.*, other_right.*) and termEql(right.*, other_left.*));
+}
+
 fn formulaEql(a: Formula, b: Formula) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
     return switch (a) {
         .truth => |v| v == b.truth,
         .atom => |v| termEql(v.*, b.atom.*),
-        .eq => |v| termEql(v.lhs.*, b.eq.lhs.*) and termEql(v.rhs.*, b.eq.rhs.*),
-        .neq => |v| termEql(v.lhs.*, b.neq.lhs.*) and termEql(v.rhs.*, b.neq.rhs.*),
+        .eq => |v| equalOperands(v.lhs, v.rhs, b.eq.lhs, b.eq.rhs),
+        .neq => |v| equalOperands(v.lhs, v.rhs, b.neq.lhs, b.neq.rhs),
         .not => |v| formulaEql(v.*, b.not.*),
         .and_formula => |v| formulaEql(v.lhs.*, b.and_formula.lhs.*) and formulaEql(v.rhs.*, b.and_formula.rhs.*),
         .or_formula => |v| formulaEql(v.lhs.*, b.or_formula.lhs.*) and formulaEql(v.rhs.*, b.or_formula.rhs.*),

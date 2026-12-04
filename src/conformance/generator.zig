@@ -84,13 +84,19 @@ pub fn collectNumeric(allocator: std.mem.Allocator, value: Value, out: *std.Arra
 }
 
 pub fn sample(module: *const ir.CoreModule, allocator: std.mem.Allocator, random: std.Random, ref: codec.TypeReference, edges: []const Value, depth: usize) codec.Error!Value {
-    if (depth >= 16) return error.InvalidValue;
+    var remaining: usize = 4096;
+    return sampleValue(module, allocator, random, ref, edges, depth, &remaining);
+}
+
+fn sampleValue(module: *const ir.CoreModule, allocator: std.mem.Allocator, random: std.Random, ref: codec.TypeReference, edges: []const Value, depth: usize, remaining: *usize) codec.Error!Value {
+    if (depth >= 16 or remaining.* == 0) return error.InvalidValue;
+    remaining.* -= 1;
     const ty = module.types.items[@backingInt(ref.id)];
     if (ty.kind == .parameter) {
         const scope = ref.parameters orelse return error.InvalidValue;
         const index = ty.param_index orelse return error.InvalidValue;
         if (index >= scope.args.len) return error.InvalidValue;
-        return sample(module, allocator, random, .{ .id = scope.args[index], .parameters = scope.parent }, edges, depth + 1);
+        return sampleValue(module, allocator, random, .{ .id = scope.args[index], .parameters = scope.parent }, edges, depth + 1, remaining);
     }
     if (ty.builtin) |builtin| return switch (builtin) {
         .nat => .{ .nat = sampleNat(random, edges) },
@@ -98,14 +104,27 @@ pub fn sample(module: *const ir.CoreModule, allocator: std.mem.Allocator, random
         .bool => .{ .boolean = random.boolean() },
         .symbol => .{ .symbol = @fromBackingInt(@intCast(random.uintLessThan(u32, @intCast(module.interner.count())))) },
     };
+    if (ir.mapType(module, ref.id)) |map| {
+        const keys = ir.mapKeys(module, map.key) orelse return error.InvalidValue;
+        if (keys.len > remaining.*) return error.InvalidValue;
+        const entries = try allocator.alloc(runtime.Field, keys.len);
+        for (keys, entries) |key, *entry| {
+            entry.* = .{
+                .name = ir.mapKeyName(module, key.name) orelse return error.InvalidValue,
+                .value = try sampleValue(module, allocator, random, .{ .id = map.value, .parameters = ref.parameters }, edges, depth + 1, remaining),
+            };
+        }
+        return .{ .record = entries };
+    }
     const declaration = module.type_decls.items[ty.decl orelse return error.InvalidValue];
     const scope: codec.Parameters = .{ .args = ty.type_args, .parent = ref.parameters };
     const parameters = if (ty.kind == .application) &scope else ref.parameters;
     return switch (declaration.kind) {
         .record => blk: {
+            if (declaration.fields.len > remaining.*) return error.InvalidValue;
             const fields = try allocator.alloc(runtime.Field, declaration.fields.len);
             for (fields, declaration.fields) |*result, entry| {
-                result.* = .{ .name = entry.name, .value = try sample(module, allocator, random, .{ .id = entry.ty, .parameters = parameters }, edges, depth + 1) };
+                result.* = .{ .name = entry.name, .value = try sampleValue(module, allocator, random, .{ .id = entry.ty, .parameters = parameters }, edges, depth + 1, remaining) };
             }
             break :blk .{ .record = fields };
         },
@@ -115,9 +134,10 @@ pub fn sample(module: *const ir.CoreModule, allocator: std.mem.Allocator, random
             const start = random.uintLessThan(usize, ctors.len);
             for (0..ctors.len) |offset| {
                 const ctor = ctors[(start + offset) % ctors.len];
+                if (ctor.fields.len > remaining.*) continue;
                 const args = try allocator.alloc(Value, ctor.fields.len);
                 for (args, ctor.fields) |*arg, entry| {
-                    arg.* = sample(module, allocator, random, .{ .id = entry.ty, .parameters = parameters }, edges, depth + 1) catch |err| switch (err) {
+                    arg.* = sampleValue(module, allocator, random, .{ .id = entry.ty, .parameters = parameters }, edges, depth + 1, remaining) catch |err| switch (err) {
                         error.InvalidValue => break,
                         else => return err,
                     };

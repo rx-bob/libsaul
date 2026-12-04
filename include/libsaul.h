@@ -30,7 +30,7 @@ SaulBytes saul_bundle_verify(SaulBundle* bundle);
 /* Describe a single verified machine as UTF-8 JSON. The returned bytes own
  * their contents and may outlive bundle. Errors have {"ok":false,"error":"..."}.
  *
- * A successful document has ok=true, schema_version={major:1,minor:0}, machine
+ * A successful document has ok=true, schema_version={major:1,minor:1}, machine
  * (the declared name), init (ordered members), state_type and action_type
  * (type IDs), and types (the reachable type graph). Reject unsupported major
  * versions and malformed documents. Empty collections are represented by [].
@@ -42,11 +42,14 @@ SaulBytes saul_bundle_verify(SaulBundle* bundle);
  *   sum          name, parameters (names), constructors (ordered entries with
  *                declared name and arguments, an ordered member array)
  *   application  declaration (record/sum ID), type_arguments (ordered IDs)
+ *   map          key_type (payload-free sum ID), value_type (type ID)
  *   parameter    declaration (its declaring record/sum ID), index (zero-based
  *                in that declaration's parameters array)
  * The state record's fields are service fields. The action sum's constructors
  * are actions. A generic declaration describes its open shape and can be
  * referenced by multiple applications. References may be forward or recursive.
+ * A map wire object contains exactly one value for each named key. Encoders
+ * write keys in declaration order. Decoders also accept a different order.
  */
 SaulBytes saul_machine_describe(SaulBundle* bundle, SaulBytes machine);
 SaulBytes saul_machine_init(SaulBundle* bundle, SaulBytes machine, SaulBytes args_json);

@@ -995,3 +995,146 @@ test "proof verification rejects a branch that omits its declared required effec
     try testing.expectEqual(.proof_failure, diagnostic.kind);
     try testing.expect(std.mem.indexOf(u8, diagnostic.message, "omits the required effect 'provider_query'") != null);
 }
+
+const map_laws = @embedFile("fixtures/FiniteTopicRouter.laws.saul");
+const map_proof = @embedFile("fixtures/FiniteTopicRouter.proof.saul");
+const map_init_args = "[{\"t3\":4,\"t1\":9,\"t2\":17}]";
+const map_none = "{\"$variant\":\"none\",\"$args\":[]}";
+const map_some = "{\"$variant\":\"some\",\"$args\":[{\"$variant\":\"first\",\"$args\":[]}]}";
+const map_init_state = "{\"routing\":{\"t2\":" ++ map_none ++ ",\"t1\":" ++ map_none ++ ",\"t3\":" ++ map_none ++ "}," ++
+    "\"reverse_index\":{\"t2\":" ++ map_none ++ ",\"t1\":" ++ map_none ++ ",\"t3\":" ++ map_none ++ "}," ++
+    "\"priorities\":{\"t2\":17,\"t1\":9,\"t3\":4}}";
+const map_route = "{\"name\":\"route\",\"args\":[{\"$variant\":\"t3\",\"$args\":[]},{\"$variant\":\"first\",\"$args\":[]}]}";
+const map_route_state = "{\"routing\":{\"t3\":" ++ map_some ++ ",\"t1\":" ++ map_none ++ ",\"t2\":" ++ map_none ++ "}," ++
+    "\"reverse_index\":{\"t1\":" ++ map_none ++ ",\"t3\":" ++ map_some ++ ",\"t2\":" ++ map_none ++ "}," ++
+    "\"priorities\":{\"t1\":9,\"t3\":4,\"t2\":17}}";
+
+test "finite maps verify reads after writes and reject false unaffected-key laws" {
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", map_laws, "PROOF", map_proof);
+    defer bundle.deinit();
+    try expectCompiled(&bundle);
+    try testing.expect(try saul.verify(&bundle, testing.io));
+
+    const false_law = try std.mem.replaceOwned(u8, testing.allocator, map_laws, "table.updated(Topic.t1, amount).lookup(Topic.t2) == table.lookup(Topic.t2)", "table.updated(Topic.t1, amount).lookup(Topic.t2) != table.lookup(Topic.t2)");
+    defer testing.allocator.free(false_law);
+    var invalid = try Bundle.compile(testing.allocator, "LAWS", false_law, "PROOF", map_proof);
+    defer invalid.deinit();
+    try expectCompiled(&invalid);
+    try testing.expect(!try saul.kernel.proofcheck.check(&invalid.module, &invalid.diagnostics));
+
+    const equality_law = map_laws ++
+        \\
+        \\law :all_maps_equal do |first: Map(Topic, Nat), second: Map(Topic, Nat)|
+        \\  first == second
+        \\end
+    ;
+    const equality_proof = map_proof ++
+        \\
+        \\proof :all_maps_equal do |first, second|
+        \\  qed
+        \\end
+    ;
+    var invalid_equality = try Bundle.compile(testing.allocator, "LAWS", equality_law, "PROOF", equality_proof);
+    defer invalid_equality.deinit();
+    try expectCompiled(&invalid_equality);
+    try testing.expect(!try saul.kernel.proofcheck.check(&invalid_equality.module, &invalid_equality.diagnostics));
+    try testing.expectEqual(.proof_failure, invalid_equality.diagnostics.slice()[0].kind);
+}
+
+test "finite map literals require every named key exactly once" {
+    for ([_]struct { initializer: []const u8, message: []const u8 }{
+        .{ .initializer = "Map.new(t1: Option.none, t2: Option.none)", .message = "missing map key 't3'" },
+        .{ .initializer = "Map.new(t1: Option.none, t1: Option.none, t2: Option.none, t3: Option.none)", .message = "duplicate map key 't1'" },
+        .{ .initializer = "Map.new(t1: Option.none, t2: Option.none, t4: Option.none)", .message = "unknown map key 't4'" },
+    }) |item| {
+        const source = try std.mem.replaceOwned(u8, testing.allocator, map_proof, "Map.new(t1: Option.none, t2: Option.none, t3: Option.none)", item.initializer);
+        defer testing.allocator.free(source);
+        var bundle = try Bundle.compile(testing.allocator, "LAWS", map_laws, "PROOF", source);
+        defer bundle.deinit();
+        try testing.expect(!try saul.verify(&bundle, testing.io));
+        for (bundle.diagnostics.slice()) |diagnostic| {
+            if (std.mem.indexOf(u8, diagnostic.message, item.message) != null) break;
+        } else return error.MissingExpectedMapDiagnostic;
+    }
+
+    const bad_keys = try std.mem.replaceOwned(u8, testing.allocator, map_laws, "  t3\n", "  t3(value: Nat)\n");
+    defer testing.allocator.free(bad_keys);
+    var invalid = try Bundle.compile(testing.allocator, "LAWS", bad_keys, "PROOF", map_proof);
+    defer invalid.deinit();
+    try testing.expect(!try saul.verify(&invalid, testing.io));
+    for (invalid.diagnostics.slice()) |diagnostic| {
+        if (std.mem.indexOf(u8, diagnostic.message, "Map requires a nonempty payload-free sum key type") != null) break;
+    } else return error.MissingExpectedMapDiagnostic;
+}
+
+test "map metadata and replay codecs enforce totality and match a third-topic update" {
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", map_laws, "PROOF", map_proof);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var description: std.Io.Writer.Allocating = .init(allocator);
+    try codec.describeMachineJson(&bundle.module, allocator, "FiniteTopicRouter", &description.writer);
+    const schema = try codec.parse(allocator, description.written());
+    const types = (try codec.field(schema, "types")).array.items;
+    var maps: usize = 0;
+    for (types) |ty| {
+        if (!std.mem.eql(u8, "map", (try codec.field(ty, "kind")).string)) continue;
+        const key = types[try nat(try codec.field(ty, "key_type"))];
+        const value = types[try nat(try codec.field(ty, "value_type"))];
+        try testing.expectEqualStrings("Topic", (try codec.field(key, "name")).string);
+        try testing.expect(value == .object);
+        maps += 1;
+    }
+    try testing.expectEqual(2, maps);
+
+    const Replay = saul.conformance.replay.Session;
+    var replay = try Replay.start(&bundle.module, testing.allocator, "FiniteTopicRouter");
+    defer replay.deinit();
+    try testing.expectError(error.MissingMapKey, replay.begin(.init, "[{\"t1\":9,\"t2\":17}]"));
+    try testing.expectError(error.InvalidJson, replay.begin(.init, "[{\"t1\":9,\"t1\":0,\"t2\":17,\"t3\":4}]"));
+    try testing.expectError(error.UnknownMapKey, replay.begin(.init, "[{\"t1\":9,\"t2\":17,\"t3\":4,\"t4\":0}]"));
+    try testing.expectError(error.UnknownMapKey, replay.begin(.init, "[{\"t1\":9,\"t2\":17,\"t4\":0}]"));
+    try replay.begin(.init, map_init_args);
+    try expectReplayKind(&replay, .init, "{\"status\":\"accepted\",\"state\":" ++ map_init_state ++ "}", "matched");
+    try testing.expectError(error.MissingMapKey, replay.begin(.action, "{\"name\":\"prioritize\",\"args\":[{\"t1\":9,\"t2\":17}]}"));
+    try replay.begin(.action, map_route);
+    const partial_state = try std.mem.replaceOwned(u8, allocator, map_route_state, ",\"t3\":4", "");
+    var partial: std.Io.Writer.Allocating = .init(allocator);
+    try partial.writer.print("{{\"status\":\"rejected\",\"reason\":\"denied\",\"state\":{s}}}", .{partial_state});
+    try testing.expectError(error.MissingMapKey, replay.finish(.action, partial.written()));
+    try expectReplayKind(&replay, .action, "{\"status\":\"accepted\",\"state\":" ++ map_route_state ++ "}", "matched");
+}
+
+test "map generation and shrinking retain every key in declaration order" {
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", map_laws, "PROOF", map_proof);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var storage: std.Io.Writer.Allocating = .init(allocator);
+    try generator.generateTraces(&bundle.module, allocator, "FiniteTopicRouter", 42, 4, 3, &storage.writer);
+    const response = try codec.parse(allocator, storage.written());
+    for ((try codec.field(response, "traces")).array.items) |trace| try expectTotalMapArgs(trace);
+    var shrinker = try ShrinkSession.start(&bundle.module, testing.allocator, "FiniteTopicRouter", "{\"init_args\":" ++ map_init_args ++ ",\"steps\":[]}");
+    defer shrinker.deinit();
+    const proposal = (try shrinker.next()).?;
+    const trace = try codec.parse(allocator, proposal);
+    try expectTotalMapArgs(trace);
+    const values = (try codec.field(trace, "init_args")).array.items[0];
+    try testing.expectEqual(0, try nat(try codec.field(values, "t2")));
+    try testing.expectEqual(9, try nat(try codec.field(values, "t1")));
+    try testing.expectEqual(4, try nat(try codec.field(values, "t3")));
+    try shrinker.report(true);
+    try expectTotalMapArgs(try codec.parse(allocator, shrinker.best()));
+}
+
+fn expectTotalMapArgs(trace: std.json.Value) !void {
+    const values = (try codec.field(trace, "init_args")).array.items[0].object;
+    try testing.expectEqualSlices(u8, "t2", values.keys()[0]);
+    try testing.expectEqualSlices(u8, "t1", values.keys()[1]);
+    try testing.expectEqualSlices(u8, "t3", values.keys()[2]);
+    try testing.expectEqual(3, values.count());
+}

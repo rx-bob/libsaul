@@ -115,6 +115,7 @@ pub const Desugarer = struct {
                     const param = self.ast.get(param_id);
                     try ctor_fields.append(allocator, .{ .name = try self.module.intern(param.name), .ty = try self.resolveType(self.ast.child(param_id, 0) orelse continue, &local_params) });
                 }
+                _ = try self.module.intern(child.name);
                 const qualified = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ node.name, child.name });
                 try constructors.append(allocator, .{ .name = try self.module.intern(qualified), .fields = try ctor_fields.toOwnedSlice(allocator) });
             }
@@ -203,7 +204,7 @@ pub const Desugarer = struct {
             const declared = self.ast.get(param_id);
             const ty = if (self.ast.child(param_id, 0)) |type_node| try self.resolveType(type_node, null) else missing: {
                 try self.report(declared.span, .type_error, "effect arguments require declared types");
-                break :missing @as(core.TypeId, @enumFromInt(0));
+                break :missing @as(core.TypeId, @fromBackingInt(@intCast(0)));
             };
             param.* = .{ .name = try self.module.intern(declared.name), .ty = ty };
         }
@@ -860,7 +861,7 @@ const ExprContext = struct {
             },
             .call => return self.lowerCall(id, expected),
             .method_call => return self.lowerMethodCall(id, expected),
-            .record_new => return self.lowerRecordNew(id),
+            .record_new => return self.lowerRecordNew(id, expected),
             .record_with => return self.lowerRecordWith(id),
             .if_expr => return self.lowerIf(id, expected, false),
             .case_expr => return self.lowerCase(id, expected, false),
@@ -990,8 +991,15 @@ const ExprContext = struct {
             try args.insert(l.module.allocator(), 0, value);
             return l.module.addExpressionWithSpan(.{ .call = .{ .function = fn_id, .args = try args.toOwnedSlice(l.module.allocator()) } }, node.span);
         }
-        if (recv_node.kind == .identifier and std.mem.eql(u8, node.name, "new")) return self.lowerRecordNew(id);
+        if (recv_node.kind == .identifier and std.mem.eql(u8, node.name, "new")) return self.lowerRecordNew(id, expected);
         const receiver_type = (try self.inferType(recv_id)) orelse expected;
+        if (receiver_type) |ty| {
+            if (core.mapType(l.module, ty)) |map| {
+                if (std.mem.eql(u8, node.name, "lookup") or std.mem.eql(u8, node.name, "updated")) {
+                    return self.lowerMapCall(id, ty, map);
+                }
+            }
+        }
         const receiver = try self.lowerExpr(recv_id, receiver_type);
         var args: std.ArrayListUnmanaged(core.ExprId) = .empty;
         try args.append(l.module.allocator(), receiver);
@@ -1020,15 +1028,53 @@ const ExprContext = struct {
         return l.module.addExpression(.{ .boolean = false });
     }
 
-    fn lowerRecordNew(self: *ExprContext, id: NodeId) anyerror!core.ExprId {
+    fn lowerMapCall(self: *ExprContext, id: NodeId, ty: core.TypeId, map: core.MapType) anyerror!core.ExprId {
+        const l = self.lowerer;
+        const node = l.ast.get(id);
+        const update = std.mem.eql(u8, node.name, "updated");
+        const inputs = l.ast.childIds(id);
+        if (inputs.len != (if (update) @as(usize, 3) else 2)) {
+            try l.report(node.span, .type_error, if (update) "Map.updated expects a key and a value" else "Map.lookup expects a key");
+            return l.module.addExpressionWithSpan(.{ .boolean = false }, node.span);
+        }
+        const prefix = if (update) core.map_update_prefix else core.map_lookup_prefix;
+        const name = try l.module.intern(try std.fmt.allocPrint(l.module.allocator(), "{s}{d}", .{ prefix, @backingInt(ty) }));
+        const function = findFn(l.module, name) orelse function: {
+            const params = try l.module.allocator().alloc(core.Param, inputs.len);
+            params[0] = .{ .name = try l.module.intern("map"), .ty = ty };
+            params[1] = .{ .name = try l.module.intern("key"), .ty = map.key };
+            if (update) params[2] = .{ .name = try l.module.intern("value"), .ty = map.value };
+            break :function try l.module.addSignature(.{
+                .name = name,
+                .params = params,
+                .result = if (update) ty else map.value,
+                .role = .prelude,
+            });
+        };
+        const args = try l.module.allocator().alloc(core.ExprId, inputs.len);
+        for (inputs, l.module.signatures.items[@backingInt(function)].params, args) |input, param, *arg| {
+            arg.* = try self.lowerExpr(input, param.ty);
+        }
+        return l.module.addExpressionWithSpan(.{ .call = .{ .function = function, .args = args } }, node.span);
+    }
+
+    fn lowerRecordNew(self: *ExprContext, id: NodeId, expected: ?core.TypeId) anyerror!core.ExprId {
         const l = self.lowerer;
         const node = l.ast.get(id);
         const recv = l.ast.child(id, 0).?;
         const recv_node = l.ast.get(recv);
-        const type_id = l.resolveTypeName(recv_node.name) orelse {
-            try l.report(recv_node.span, .type_error, "unknown record type in .new call");
-            return l.module.addExpression(.{ .boolean = false });
+        const type_id = type_id: {
+            if (std.mem.eql(u8, recv_node.name, "Map")) {
+                if (expected) |ty| if (core.mapType(l.module, ty) != null) break :type_id ty;
+                try l.report(recv_node.span, .type_error, "Map.new requires an expected Map type");
+                return l.module.addExpressionWithSpan(.{ .boolean = false }, node.span);
+            }
+            break :type_id l.resolveTypeName(recv_node.name) orelse {
+                try l.report(recv_node.span, .type_error, "unknown record type in .new call");
+                return l.module.addExpression(.{ .boolean = false });
+            };
         };
+        const map = core.mapType(l.module, type_id);
         const args = l.ast.childIds(id)[1..];
         var fields: std.ArrayListUnmanaged(core.FieldValue) = .empty;
         for (args) |arg_id| {
@@ -1037,21 +1083,39 @@ const ExprContext = struct {
                 try l.report(arg.span, .type_error, "record construction requires named fields");
                 continue;
             }
-            try fields.append(l.module.allocator(), .{ .name = try l.module.intern(arg.name), .value = try self.lowerExpr(l.ast.child(arg_id, 0).?, null) });
+            const name = try l.module.intern(arg.name);
+            const field_type = if (map) |info| info.value else self.recordFieldType(type_id, name);
+            try fields.append(l.module.allocator(), .{
+                .name = name,
+                .value = try self.lowerExpr(l.ast.child(arg_id, 0).?, field_type),
+            });
         }
         return l.module.addExpressionWithSpan(.{ .record_init = .{ .ty = type_id, .fields = try fields.toOwnedSlice(l.module.allocator()) } }, node.span);
+    }
+
+    fn recordFieldType(self: *ExprContext, id: core.TypeId, name: core.SymId) ?core.TypeId {
+        const module = self.lowerer.module;
+        const node = module.types.items[@backingInt(id)];
+        const decl_id = node.decl orelse return null;
+        for (module.type_decls.items[decl_id].fields) |field| {
+            if (field.name == name and core.mapType(module, field.ty) != null) return field.ty;
+        }
+        return null;
     }
 
     fn lowerRecordWith(self: *ExprContext, id: NodeId) anyerror!core.ExprId {
         const l = self.lowerer;
         const node = l.ast.get(id);
         const base_id = l.ast.child(id, 0).?;
+        const base_type = try self.inferType(base_id);
         const base = try self.lowerExpr(base_id, null);
         var fields: std.ArrayListUnmanaged(core.FieldValue) = .empty;
         for (l.ast.childIds(id)[1..]) |arg_id| {
             const arg = l.ast.get(arg_id);
             if (arg.kind != .named_arg) continue;
-            try fields.append(l.module.allocator(), .{ .name = try l.module.intern(arg.name), .value = try self.lowerExpr(l.ast.child(arg_id, 0).?, null) });
+            const name = try l.module.intern(arg.name);
+            const expected = if (base_type) |ty| self.recordFieldType(ty, name) else null;
+            try fields.append(l.module.allocator(), .{ .name = name, .value = try self.lowerExpr(l.ast.child(arg_id, 0).?, expected) });
         }
         return l.module.addExpressionWithSpan(.{ .record_with = .{ .base = base, .fields = try fields.toOwnedSlice(l.module.allocator()) } }, node.span);
     }
@@ -1150,7 +1214,12 @@ const ExprContext = struct {
                 const left_type = try self.inferType(a);
                 const right_type = try self.inferType(b);
                 const int_type: core.TypeId = @fromBackingInt(@intCast(2));
-                const expected = if (left_type == int_type or right_type == int_type) int_type else null;
+                const expected = expected: {
+                    if (left_type == int_type or right_type == int_type) break :expected int_type;
+                    if (left_type) |ty| if (core.mapType(l.module, ty) != null) break :expected ty;
+                    if (right_type) |ty| if (core.mapType(l.module, ty) != null) break :expected ty;
+                    break :expected null;
+                };
                 const lhs = try self.lowerExpr(a, expected);
                 const rhs = try self.lowerExpr(b, expected);
                 if (std.mem.eql(u8, node.op, "==")) return l.module.addPropositionWithSpan(.{ .eq = .{ .lhs = lhs, .rhs = rhs } }, node.span);
@@ -1328,6 +1397,10 @@ const ExprContext = struct {
             .method_call => {
                 const receiver_id = l.ast.child(id, 0).?;
                 const receiver_type = (try self.inferType(receiver_id)) orelse return null;
+                if (core.mapType(l.module, receiver_type)) |map| {
+                    if (std.mem.eql(u8, node.name, "lookup")) return map.value;
+                    if (std.mem.eql(u8, node.name, "updated")) return receiver_type;
+                }
                 if (try self.machineForType(receiver_type)) |machine| {
                     if (try self.lowerer.findAction(machine.name, node.name) != null) {
                         if (machine.step_fn) |fn_id| return l.module.signatures.items[@backingInt(fn_id)].result;

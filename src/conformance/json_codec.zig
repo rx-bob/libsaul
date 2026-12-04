@@ -17,7 +17,7 @@ pub const Outcome = union(enum) {
 };
 pub const Step = struct { action: Value, expected: Outcome, environment: bool = false };
 pub const Trace = struct { init_args: []const Value, init_result: Outcome, steps: []const Step };
-pub const Error = eval.Error || error{ InvalidJson, UnknownMachine, InvalidValue, InvalidOutcome, WriteFailed };
+pub const Error = eval.Error || error{ InvalidJson, UnknownMachine, InvalidValue, InvalidOutcome, MissingMapKey, UnknownMapKey, WriteFailed };
 
 pub fn machine(module: *const ir.CoreModule, name: []const u8) Error!ir.MachineMetadata {
     for (module.machines.items) |entry| {
@@ -50,13 +50,15 @@ const SchemaMember = struct { name: []const u8, type: usize };
 const SchemaConstructor = struct { name: []const u8, arguments: []const SchemaMember };
 const SchemaType = struct {
     id: usize,
-    kind: enum { scalar, record, sum, application, parameter },
+    kind: enum { scalar, record, sum, application, parameter, map },
     name: ?[]const u8 = null,
     parameters: ?[]const []const u8 = null,
     fields: ?[]const SchemaMember = null,
     constructors: ?[]const SchemaConstructor = null,
     declaration: ?usize = null,
     type_arguments: ?[]const usize = null,
+    key_type: ?usize = null,
+    value_type: ?usize = null,
     index: ?u16 = null,
 };
 
@@ -96,6 +98,16 @@ const MachineSchema = struct {
                 .index = node.param_index orelse return error.InvalidValue,
             },
             .application => entry: {
+                if (ir.mapType(self.module, ty)) |map| {
+                    const key = try self.typeRef(map.key, owner);
+                    const value = try self.typeRef(map.value, owner);
+                    break :entry .{
+                        .id = self.types.items.len,
+                        .kind = .map,
+                        .key_type = key,
+                        .value_type = value,
+                    };
+                }
                 const decl = try self.declaration(node.decl orelse return error.InvalidValue);
                 const args = try self.allocator.alloc(usize, node.type_args.len);
                 for (node.type_args, args) |arg, *id| id.* = try self.typeRef(arg, owner);
@@ -108,7 +120,8 @@ const MachineSchema = struct {
             },
         };
         for (self.types.items) |existing| {
-            if (existing.kind != entry.kind or existing.declaration != entry.declaration or existing.index != entry.index) continue;
+            if (existing.kind != entry.kind or existing.declaration != entry.declaration or existing.index != entry.index or
+                existing.key_type != entry.key_type or existing.value_type != entry.value_type) continue;
             if (!std.mem.eql(u8, existing.name orelse "", entry.name orelse "")) continue;
             if (!std.mem.eql(usize, existing.type_arguments orelse &.{}, entry.type_arguments orelse &.{})) continue;
             if (entry.type_arguments) |args| self.allocator.free(args);
@@ -166,7 +179,7 @@ pub fn describeMachineJson(module: *const ir.CoreModule, allocator: std.mem.Allo
     try schema.completeDeclarations();
     std.json.Stringify.value(.{
         .ok = true,
-        .schema_version = .{ .major = @as(u32, 1), .minor = @as(u32, 0) },
+        .schema_version = .{ .major = @as(u32, 1), .minor = @as(u32, 1) },
         .machine = module.interner.get(info.name),
         .init = init,
         .state_type = state_id,
@@ -297,6 +310,7 @@ pub const TypeReference = struct { id: ir.TypeId, parameters: ?*const Parameters
 pub fn parse(allocator: std.mem.Allocator, input: []const u8) Error!std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, allocator, input, .{
         .parse_numbers = false,
+        .duplicate_field_behavior = .@"error",
     }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidJson,
@@ -326,6 +340,27 @@ fn decode(module: *ir.CoreModule, allocator: std.mem.Allocator, ref: TypeReferen
             break :blk .{ .symbol = try module.intern(symbol.string) };
         },
     };
+    if (ir.mapType(module, ref.id)) |map| {
+        const keys = ir.mapKeys(module, map.key) orelse return error.InvalidValue;
+        if (json != .object) return error.InvalidValue;
+        var known: usize = 0;
+        for (keys) |key| {
+            const name = ir.mapKeyName(module, key.name) orelse return error.InvalidValue;
+            if (json.object.contains(module.interner.get(name))) known += 1;
+        }
+        if (known != json.object.count()) return error.UnknownMapKey;
+        if (known != keys.len) return error.MissingMapKey;
+        const fields = try allocator.alloc(runtime.Field, keys.len);
+        for (keys, fields) |key, *entry| {
+            const name = ir.mapKeyName(module, key.name) orelse return error.InvalidValue;
+            const input = json.object.get(module.interner.get(name)).?;
+            entry.* = .{
+                .name = name,
+                .value = try decode(module, allocator, .{ .id = map.value, .parameters = ref.parameters }, input, depth + 1),
+            };
+        }
+        return .{ .record = fields };
+    }
     const declaration_id = ty.decl orelse return error.InvalidValue;
     if (declaration_id >= module.type_decls.items.len) return error.InvalidValue;
     const declaration = module.type_decls.items[declaration_id];

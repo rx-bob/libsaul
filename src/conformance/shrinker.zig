@@ -187,18 +187,25 @@ fn load(module: *ir.CoreModule, allocator: std.mem.Allocator, info: ir.MachineMe
 }
 
 fn numericAt(trace: *Input, index: usize) ?*Value {
-    var count: usize = 0;
-    for (trace.init_args) |*arg| {
-        if (arg.* != .nat and arg.* != .int) continue;
-        if (count == index) return arg;
-        count += 1;
-    }
-    for (trace.actions) |*action| {
-        for (@constCast(action.variant.args)) |*arg| {
-            if (arg.* != .nat and arg.* != .int) continue;
-            if (count == index) return arg;
-            count += 1;
-        }
+    var remaining = index;
+    for (trace.init_args) |*arg| if (numericIn(arg, &remaining)) |value| return value;
+    for (trace.actions) |*action| if (numericIn(action, &remaining)) |value| return value;
+    return null;
+}
+
+fn numericIn(value: *Value, remaining: *usize) ?*Value {
+    switch (value.*) {
+        .nat, .int => {
+            if (remaining.* == 0) return value;
+            remaining.* -= 1;
+        },
+        .record => |fields| for (@constCast(fields)) |*field| {
+            if (numericIn(&field.value, remaining)) |target| return target;
+        },
+        .variant => |variant| for (@constCast(variant.args)) |*argument| {
+            if (numericIn(argument, remaining)) |target| return target;
+        },
+        else => {},
     }
     return null;
 }

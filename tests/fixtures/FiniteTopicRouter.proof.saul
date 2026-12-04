@@ -1,0 +1,27 @@
+require "LAWS"
+
+implement FiniteTopicRouter
+  def init(priorities: Map(Topic, Nat)) : StepResult(FiniteTopicRouter)
+    StepResult.accepted(FiniteTopicRouter.new(routing: Map.new(t1: Option.none, t2: Option.none, t3: Option.none), reverse_index: Map.new(t3: Option.none, t2: Option.none, t1: Option.none), priorities: priorities))
+  end
+
+  on route(topic: Topic, account: Account) do
+    self.with(routing: self.routing.updated(topic, Option.some(account)), reverse_index: self.reverse_index.updated(topic, Option.some(account)))
+  end
+
+  on prioritize(priorities: Map(Topic, Nat)) do
+    self.with(priorities: priorities)
+  end
+end
+
+proof :read_after_write do |table, key, amount|
+  qed
+end
+
+proof :unaffected_key do |table, amount|
+  qed
+end
+
+proof :distinct_keys do |table, write, read, amount|
+  qed
+end

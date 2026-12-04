@@ -436,6 +436,7 @@ fn seedRecordBindings(context: *simp.Context, module: *const core.CoreModule, pa
     }
 }
 fn symbolicValue(context: *simp.Context, module: *const core.CoreModule, name: core.SymId, ty: core.TypeId) Error!*simp.Term {
+    if (core.mapType(module, ty) != null) return context.makeVariable(name);
     const decl_index = typeDeclaration(module, ty) orelse return context.makeVariable(name);
     const decl = module.type_decls.items[decl_index];
     if (decl.kind != .record) return context.makeVariable(name);
