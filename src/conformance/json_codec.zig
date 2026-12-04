@@ -70,6 +70,7 @@ pub fn bindWorld(module: *const ir.CoreModule, allocator: std.mem.Allocator, inf
 }
 
 const SchemaMember = struct { name: []const u8, type: usize };
+const SchemaEffect = struct { name: []const u8, parameters: []const SchemaMember, result_type: usize };
 const SchemaConstructor = struct { name: []const u8, arguments: []const SchemaMember };
 const SchemaType = struct {
     id: usize,
@@ -165,6 +166,26 @@ const MachineSchema = struct {
         return result;
     }
 
+    fn effects(self: *MachineSchema) Error![]const SchemaEffect {
+        var result: std.ArrayList(SchemaEffect) = .empty;
+        const result_name = self.module.interner.find("result");
+        for (self.module.effects.items) |effect| {
+            if (effect.owner != self.machine_info.name) continue;
+            const signature = self.module.signatures.items[@backingInt(effect.function)];
+            const wrapper_type = self.module.types.items[@backingInt(signature.result)];
+            const wrapper = self.module.type_decls.items[wrapper_type.decl orelse return error.InvalidValue];
+            const reply = for (wrapper.fields) |member| {
+                if (member.name == result_name) break member.ty;
+            } else return error.InvalidValue;
+            try result.append(self.allocator, .{
+                .name = self.module.interner.get(effect.name),
+                .parameters = try self.members(signature.params[1..], null),
+                .result_type = try self.typeRef(reply, null),
+            });
+        }
+        return result.items;
+    }
+
     fn completeDeclarations(self: *MachineSchema) Error!void {
         var index: usize = 0;
         while (index < self.declarations.count()) : (index += 1) {
@@ -209,15 +230,17 @@ pub fn describeMachineJson(module: *const ir.CoreModule, allocator: std.mem.Allo
     const state_id = try schema.typeRef(info.state_type, null);
     const action_id = try schema.typeRef(info.action_type, null);
     const world_id = if (world(module, info)) |associated| try schema.typeRef(associated.state_type, null) else null;
+    const effects = try schema.effects();
     try schema.completeDeclarations();
     std.json.Stringify.value(.{
         .ok = true,
-        .schema_version = .{ .major = @as(u32, 1), .minor = @as(u32, 3) },
+        .schema_version = .{ .major = @as(u32, 1), .minor = @as(u32, 4) },
         .machine = module.interner.get(info.name),
         .init = init,
         .state_type = state_id,
         .action_type = action_id,
         .world_type = world_id,
+        .effects = effects,
         .types = schema.types.items,
     }, .{ .emit_null_optional_fields = false }, writer) catch return error.WriteFailed;
 }

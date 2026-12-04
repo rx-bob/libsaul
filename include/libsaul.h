@@ -30,12 +30,16 @@ SaulBytes saul_bundle_verify(SaulBundle* bundle);
 /* Describe a single verified machine as UTF-8 JSON. The returned bytes own
  * their contents and may outlive bundle. Errors have {"ok":false,"error":"..."}.
  *
- * A successful document has ok=true, schema_version={major:1,minor:3}, machine
+ * A successful document has ok=true, schema_version={major:1,minor:4}, machine
  * (the declared name), init (ordered members), state_type and action_type
  * (type IDs), and types (the reachable type graph). Reject unsupported major
  * versions and malformed documents. Empty collections are represented by [].
  * Since minor 3, world_type identifies the associated world state record
  * in the same graph. It is absent for worldless machines and older minors.
+ * Since minor 4, effects contains the machine's declared effects in order, or
+ * [] when it has none. Each entry has name, parameters (ordered external
+ * members), and result_type (the public reply's type ID). The native effect
+ * machinery supplies the current world and consumes the successor internally.
  *
  * A member has name and type (an ID). Type IDs are local to the document.
  * Each type has id and kind with these additional properties:

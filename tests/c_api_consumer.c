@@ -171,9 +171,10 @@ static void test_machine_description(void) {
     saul_bundle_free(bundle);
     assert(first.ptr && second.ptr && first.len == second.len);
     assert(memcmp(first.ptr, second.ptr, first.len) == 0);
-    assert(contains(first, "\"schema_version\":{\"major\":1,\"minor\":3}"));
+    assert(contains(first, "\"schema_version\":{\"major\":1,\"minor\":4}"));
     assert(contains(first, "\"machine\":\"Account\""));
     assert(!contains(first, "\"world_type\""));
+    assert(contains(first, "\"effects\":[]"));
     assert(contains(first, "\"init\":[{\"name\":\"initial\",\"type\":0},{\"name\":\"minimum\",\"type\":0}]"));
     assert(contains(first, "\"id\":0,\"kind\":\"scalar\",\"name\":\"Nat\""));
     assert(contains(first, "\"fields\":[{\"name\":\"balance\",\"type\":0}]"));
@@ -592,6 +593,26 @@ static void check_router_description(SaulBundle *bundle, SaulBytes machine) {
         "\"bounds\":{\"lower\":0,\"upper\":7}}", ttl_value);
     assert(contains(description, expected));
     snprintf(expected, sizeof(expected), "{\"name\":\"route\",\"arguments\":[{\"name\":\"topic\",\"type\":%zu}]}", topic);
+    assert(contains(description, expected));
+
+    size_t account = read_schema_id(description, "\"effects\":[{\"name\":\"provider_query\","
+        "\"parameters\":[{\"name\":\"account\",\"type\":");
+    snprintf(expected, sizeof(expected), "{\"id\":%zu,\"kind\":\"sum\",\"name\":\"Account\"", account);
+    assert(contains(description, expected));
+    snprintf(expected, sizeof(expected), "\"effects\":[{\"name\":\"provider_query\","
+        "\"parameters\":[{\"name\":\"account\",\"type\":%zu},{\"name\":\"topic\",\"type\":%zu}],"
+        "\"result_type\":", account, topic);
+    size_t result_type = read_schema_id(description, expected);
+    snprintf(expected, sizeof(expected), "{\"id\":%zu,\"kind\":\"application\",\"declaration\":", result_type);
+    size_t result_decl = read_schema_id(description, expected);
+    snprintf(expected, sizeof(expected), "{\"id\":%zu,\"kind\":\"sum\",\"name\":\"Result\"", result_decl);
+    assert(contains(description, expected));
+    size_t nat = read_schema_id(description, "{\"name\":\"raw\",\"type\":");
+    snprintf(expected, sizeof(expected), "{\"id\":%zu,\"kind\":\"application\",\"declaration\":%zu,"
+        "\"type_arguments\":[%zu,", result_type, result_decl, nat);
+    size_t symbol = read_schema_id(description, expected);
+    snprintf(expected, sizeof(expected), "{\"id\":%zu,\"kind\":\"scalar\",\"name\":\"Symbol\"}", symbol);
+    assert(!contains(description, "ProviderQuotaRouterWorld_provider_query_Effect"));
     expect_and_free(description, expected);
 }
 
