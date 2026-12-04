@@ -11,6 +11,7 @@ extern "C" {
 
 typedef struct SaulBundle SaulBundle;
 typedef struct SaulReplay SaulReplay;
+typedef struct SaulCoverage SaulCoverage;
 typedef struct SaulShrinker SaulShrinker;
 
 typedef struct SaulBytes {
@@ -87,6 +88,34 @@ SaulBytes saul_replay_finish_init(SaulReplay* replay, SaulBytes observation_json
 SaulBytes saul_replay_begin_action(SaulReplay* replay, SaulBytes action_json);
 SaulBytes saul_replay_finish_action(SaulReplay* replay, SaulBytes observation_json);
 void saul_replay_free(SaulReplay* replay);
+
+/* A coverage run owns counts for one named, verified machine. Start returns
+ * NULL on invalid input. Covered replays retain the run and its bundle until
+ * freed. Coordinate release with operations on the same handle.
+ *
+ * Normal replays credit actions and source branches when finishing with a
+ * valid observation, including rejected actions and diverging observations.
+ * Initialization, host crashes, and the other replay purposes add no normal
+ * coverage. An unfinished step adds no coverage.
+ *
+ * A report has ok, machine, snapshots, actions, branches, and fields. Actions
+ * include their declared name, span and count. Branch entries include action,
+ * declaration, span, kind (guard, conditional, match_arm), outcome and count.
+ * Guard/conditional outcomes are 0=false and 1=true. Match outcomes are
+ * zero-based arm indices. Spans contain a source name and start/end byte
+ * offsets. Each field includes its name, first observed value (or null) and
+ * a varied flag. Release reports with saul_bytes_free.
+ */
+enum {
+    SAUL_REPLAY_PURPOSE_NORMAL = 0,
+    SAUL_REPLAY_PURPOSE_WITNESS = 1,
+    SAUL_REPLAY_PURPOSE_SHRINK = 2,
+    SAUL_REPLAY_PURPOSE_SETUP = 3
+};
+SaulCoverage* saul_coverage_start(SaulBundle* bundle, SaulBytes machine);
+SaulReplay* saul_replay_start_covered(SaulCoverage* run, uint32_t purpose);
+SaulBytes saul_coverage_report(SaulCoverage* run);
+void saul_coverage_free(SaulCoverage* run);
 
 SaulShrinker* saul_shrinker_start(SaulBundle* bundle, SaulBytes machine, SaulBytes failing_trace_json);
 /* A null pointer and zero length indicate convergence. Report each candidate before requesting another. */

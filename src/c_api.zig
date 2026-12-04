@@ -2,6 +2,7 @@ const std = @import("std");
 const Bundle = @import("frontend/bundle.zig").Bundle;
 const codec = @import("conformance/json_codec.zig");
 const replay = @import("conformance/replay.zig");
+const coverage = @import("conformance/coverage.zig");
 const generator = @import("conformance/generator.zig");
 const ShrinkSession = @import("conformance/shrinker.zig").ShrinkSession;
 const render = @import("cli/render_json.zig");
@@ -42,9 +43,15 @@ const SaulBundle = struct {
         return ok;
     }
 };
+const SaulCoverage = struct {
+    owner: *SaulBundle,
+    run: coverage.Run,
+    refs: std.atomic.Value(usize) = .init(1),
+};
 const SaulReplay = struct {
     owner: *SaulBundle,
     session: replay.Session,
+    run: ?*SaulCoverage,
 };
 const SaulShrinker = struct {
     owner: *SaulBundle,
@@ -155,10 +162,73 @@ export fn saul_replay_start(bundle_ptr: ?*SaulBundle, machine_name: SaulBytes) c
     defer handle.lock.unlock();
     if (!(handle.ensureVerified() catch return null)) return null;
     const session = replay.Session.start(&handle.bundle.module, allocator, name) catch return null;
-    const playback = allocator.create(SaulReplay) catch return null;
-    playback.* = .{ .owner = handle, .session = session };
+    return newReplay(handle, session, null);
+}
+
+export fn saul_coverage_start(bundle_ptr: ?*SaulBundle, machine_name: SaulBytes) callconv(.c) ?*SaulCoverage {
+    const handle = bundle_ptr orelse return null;
+    const name = machine_name.slice() orelse return null;
+    handle.acquire();
+    defer handle.lock.unlock();
+    if (!(handle.ensureVerified() catch return null)) return null;
+
+    const run_handle = allocator.create(SaulCoverage) catch return null;
+    const run = coverage.Run.init(&handle.bundle.module, allocator, name) catch {
+        allocator.destroy(run_handle);
+        return null;
+    };
+    run_handle.* = .{ .owner = handle, .run = run };
     _ = handle.refs.fetchAdd(1, .monotonic);
+    return run_handle;
+}
+
+export fn saul_replay_start_covered(run_ptr: ?*SaulCoverage, purpose_id: u32) callconv(.c) ?*SaulReplay {
+    const run = run_ptr orelse return null;
+    const purpose: coverage.Purpose = switch (purpose_id) {
+        0 => .normal,
+        1 => .witness,
+        2 => .shrink,
+        3 => .setup,
+        else => return null,
+    };
+    const handle = run.owner;
+    handle.acquire();
+    defer handle.lock.unlock();
+    const session = replay.Session.startCovered(&handle.bundle.module, allocator, &run.run, purpose) catch return null;
+    return newReplay(handle, session, run);
+}
+
+fn newReplay(owner: *SaulBundle, session: replay.Session, run: ?*SaulCoverage) ?*SaulReplay {
+    const playback = allocator.create(SaulReplay) catch {
+        var abandoned = session;
+        abandoned.deinit();
+        return null;
+    };
+    playback.* = .{ .owner = owner, .session = session, .run = run };
+    _ = owner.refs.fetchAdd(1, .monotonic);
+    if (run) |handle| _ = handle.refs.fetchAdd(1, .monotonic);
     return playback;
+}
+
+export fn saul_coverage_report(run_ptr: ?*SaulCoverage) callconv(.c) SaulBytes {
+    const run = run_ptr orelse return diagnostic(error.InvalidCoverage);
+    const handle = run.owner;
+    handle.acquire();
+    defer handle.lock.unlock();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    run.run.writeReport(handle.bundle.sources, &out.writer) catch |err| return diagnostic(err);
+    return SaulBytes.from(out.toOwnedSlice() catch |err| return diagnostic(err));
+}
+
+export fn saul_coverage_free(run_ptr: ?*SaulCoverage) callconv(.c) void {
+    const run = run_ptr orelse return;
+    if (run.refs.fetchSub(1, .acq_rel) == 1) {
+        const owner = run.owner;
+        run.run.deinit();
+        allocator.destroy(run);
+        saul_bundle_free(owner);
+    }
 }
 
 export fn saul_replay_begin_init(playback: ?*SaulReplay, args_json: SaulBytes) callconv(.c) SaulBytes {
@@ -202,8 +272,10 @@ fn replayFinish(playback_ptr: ?*SaulReplay, operation: replay.Operation, bytes: 
 export fn saul_replay_free(playback_ptr: ?*SaulReplay) callconv(.c) void {
     const playback = playback_ptr orelse return;
     const owner = playback.owner;
+    const run = playback.run;
     playback.session.deinit();
     allocator.destroy(playback);
+    saul_coverage_free(run);
     saul_bundle_free(owner);
 }
 

@@ -16,7 +16,7 @@ pub const BuiltinType = enum { bool, nat, int, symbol };
 pub const TypeNode = struct { name: SymId, kind: TypeKind, builtin: ?BuiltinType = null, decl: ?u32 = null, type_args: []const TypeId = &.{}, param_index: ?u16 = null };
 pub const TypeParam = struct { name: SymId };
 pub const Field = struct { name: SymId, ty: TypeId };
-pub const Constructor = struct { name: SymId, fields: []const Field };
+pub const Constructor = struct { name: SymId, fields: []const Field, span: ?Span = null };
 pub const TypeDecl = struct {
     name: SymId,
     kind: TypeKind,
@@ -69,12 +69,12 @@ pub const Expr = union(enum) {
     field_get: struct { base: ExprId, field: SymId },
     call: struct { function: FnId, args: []const ExprId },
     let_bind: struct { name: SymId, value: ExprId, body: ExprId },
-    if_expr: struct { condition: PropId, then_expr: ExprId, else_expr: ExprId },
+    if_expr: struct { condition: PropId, then_expr: ExprId, else_expr: ExprId, is_guard: bool = false },
     match_expr: struct { value: ExprId, arms: []const MatchArm },
 };
 pub const FieldValue = struct { name: SymId, value: ExprId };
 pub const Pattern = union(enum) { wildcard, bind: SymId, constructor: struct { name: SymId, fields: []const Pattern } };
-pub const MatchArm = struct { pattern: Pattern, value: ExprId };
+pub const MatchArm = struct { pattern: Pattern, value: ExprId, span: ?Span = null };
 
 pub const Prop = union(enum) {
     eq: struct { lhs: ExprId, rhs: ExprId },

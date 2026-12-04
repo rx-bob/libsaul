@@ -15,11 +15,22 @@ pub const Error = std.mem.Allocator.Error || error{
 
 pub const Binding = struct { name: ir.SymId, value: Value };
 
+/// Source events are emitted only when the caller provides a journal.
+pub const Branch = struct {
+    declaration: ir.FnId,
+    span: @import("../ir/span.zig").Span,
+    kind: enum { guard, conditional, match_arm },
+    // Guard and conditional outcomes use false=0 and true=1.
+    outcome: usize,
+};
+
 pub const Evaluator = struct {
     module: *const ir.CoreModule,
     allocator: std.mem.Allocator,
     fuel: usize = 1_000_000,
     depth: usize = 0,
+    branches: ?*std.ArrayList(Branch) = null,
+    declaration: ?ir.FnId = null,
 
     pub fn init(module: *const ir.CoreModule, allocator: std.mem.Allocator) Evaluator {
         return .{ .module = module, .allocator = allocator };
@@ -40,6 +51,9 @@ pub const Evaluator = struct {
             for (signature.params, args) |param, arg| {
                 bindings.appendAssumeCapacity(.{ .name = param.name, .value = arg });
             }
+            const caller = self.declaration;
+            self.declaration = id;
+            defer self.declaration = caller;
             return self.expression(body, &bindings);
         }
         return error.MissingDefinition;
@@ -75,6 +89,16 @@ pub const Evaluator = struct {
         };
     }
 
+    fn recordBranch(self: *Evaluator, span: ?@import("../ir/span.zig").Span, kind: @FieldType(Branch, "kind"), outcome: usize) Error!void {
+        const branches = self.branches orelse return;
+        try branches.append(self.allocator, .{
+            .declaration = self.declaration orelse return,
+            .span = span orelse return,
+            .kind = kind,
+            .outcome = outcome,
+        });
+    }
+
     fn expression(self: *Evaluator, id: ir.ExprId, scope: *std.ArrayList(Binding)) Error!Value {
         try self.enter();
         defer self.depth -= 1;
@@ -101,10 +125,11 @@ pub const Evaluator = struct {
                 try scope.append(self.allocator, .{ .name = node.name, .value = try self.expression(node.value, scope) });
                 break :blk self.expression(node.body, scope);
             },
-            .if_expr => |node| self.expression(
-                if (try self.proposition(node.condition, scope)) node.then_expr else node.else_expr,
-                scope,
-            ),
+            .if_expr => |node| blk: {
+                const taken = try self.proposition(node.condition, scope);
+                try self.recordBranch(self.module.expression_spans.items[index], if (node.is_guard) .guard else .conditional, @intFromBool(taken));
+                break :blk self.expression(if (taken) node.then_expr else node.else_expr, scope);
+            },
             .field_get => |node| (try self.expression(node.base, scope)).field(node.field) orelse error.InvalidExpression,
             .record_init => |node| self.record(node.ty, node.fields, scope),
             .record_with => |node| blk: {
@@ -125,8 +150,11 @@ pub const Evaluator = struct {
                 const subject = try self.expression(node.value, scope);
                 const len = scope.items.len;
                 defer scope.shrinkRetainingCapacity(len);
-                for (node.arms) |arm| {
-                    if (try self.match(arm.pattern, subject, scope)) break :blk self.expression(arm.value, scope);
+                for (node.arms, 0..) |arm, arm_index| {
+                    if (try self.match(arm.pattern, subject, scope)) {
+                        try self.recordBranch(arm.span, .match_arm, arm_index);
+                        break :blk self.expression(arm.value, scope);
+                    }
                     scope.shrinkRetainingCapacity(len);
                 }
                 break :blk error.NonExhaustiveMatch;

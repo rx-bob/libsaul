@@ -54,8 +54,12 @@ static void replay_account_test(void) {
     SaulBundle *bundle = saul_bundle_compile(input("LAWS"), input(laws), input("PROOF"), input(proof));
     assert(bundle);
     assert(saul_replay_start(bundle, input("Unknown")) == NULL);
+    assert(saul_coverage_start(bundle, input("Unknown")) == NULL);
+    SaulCoverage *coverage = saul_coverage_start(bundle, input("Account"));
+    assert(coverage);
+    assert(saul_replay_start_covered(coverage, UINT32_MAX) == NULL);
     SaulReplay *sessions[] = {
-        saul_replay_start(bundle, input("Account")),
+        saul_replay_start_covered(coverage, SAUL_REPLAY_PURPOSE_NORMAL),
         saul_replay_start(bundle, input("Account")),
         saul_replay_start(bundle, input("Account")),
     };
@@ -96,6 +100,13 @@ static void replay_account_test(void) {
     expect_and_free(saul_replay_begin_action(sessions[0], input(deposit)), "ReplayTerminated");
     expect_and_free(saul_replay_begin_action(sessions[2], input(deposit)), "ReplayTerminated");
     expect_and_free(saul_replay_begin_action(NULL, input(deposit)), "InvalidReplay");
+    SaulBytes report = saul_coverage_report(coverage);
+    assert(contains(report, "\"snapshots\":2"));
+    assert(contains(report, "\"kind\":\"match_arm\",\"outcome\":0,\"count\":2"));
+    assert(contains(report, "\"name\":\"balance\",\"varied\":true,\"first\":2"));
+    saul_bytes_free(report);
+    saul_coverage_free(coverage);
+    expect_and_free(saul_coverage_report(NULL), "InvalidCoverage");
     for (size_t i = 0; i < sizeof(sessions) / sizeof(*sessions); ++i) saul_replay_free(sessions[i]);
     saul_replay_free(NULL);
 }

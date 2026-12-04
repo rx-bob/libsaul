@@ -501,3 +501,111 @@ test "metadata shares generic declarations and closes recursive type references"
     const malformed = try std.mem.replaceOwned(u8, arena.allocator(), buffer.written(), "\"fields\":[]", "\"fields\":{}");
     try testing.expectError(error.UnexpectedToken, MachineDescription.read(arena.allocator(), malformed));
 }
+
+test "only finished normal replay actions credit coverage and field variation" {
+    const Replay = saul.conformance.replay.Session;
+    const Run = saul.conformance.coverage.Run;
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", laws, "PROOF", proof);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+
+    var coverage = try Run.init(&bundle.module, testing.allocator, "Account");
+    defer coverage.deinit();
+    var independent = try Run.init(&bundle.module, testing.allocator, "Account");
+    defer independent.deinit();
+    var batch: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer batch.deinit();
+    try generator.generateTraces(&bundle.module, testing.allocator, "Account", 42, 4, 8, &batch.writer);
+    try testing.expectEqualSlices(u64, &.{ 0, 0, 0 }, coverage.action_counts);
+    try testing.expectEqual(0, coverage.branches.count());
+
+    const zero = "{\"name\":\"deposit\",\"args\":[0]}";
+    const deposit = "{\"name\":\"deposit\",\"args\":[1]}";
+    const freeze = "{\"name\":\"freeze\",\"args\":[]}";
+    const ten = "{\"status\":\"accepted\",\"state\":{\"balance\":10,\"min_balance\":0,\"frozen\":false}}";
+    const eleven = "{\"status\":\"accepted\",\"state\":{\"balance\":11,\"min_balance\":0,\"frozen\":false}}";
+    const twenty = "{\"status\":\"accepted\",\"state\":{\"balance\":20,\"min_balance\":0,\"frozen\":false}}";
+    const twenty_one = "{\"status\":\"accepted\",\"state\":{\"balance\":21,\"min_balance\":0,\"frozen\":false}}";
+
+    var normal = try Replay.startCovered(&bundle.module, testing.allocator, &coverage, .normal);
+    defer normal.deinit();
+    var other = try Replay.startCovered(&bundle.module, testing.allocator, &independent, .normal);
+    defer other.deinit();
+    try normal.begin(.init, "[10,0]");
+    try other.begin(.init, "[10,0]");
+    try expectReplayKind(&normal, .init, ten, "matched");
+    try expectReplayKind(&other, .init, ten, "matched");
+    try testing.expectEqual(0, coverage.snapshots);
+
+    try normal.begin(.action, zero);
+    try other.begin(.action, freeze);
+    try testing.expectEqual(0, coverage.branches.count());
+    try testing.expectError(error.InvalidValue, normal.finish(.action, "{\"status\":\"accepted\",\"state\":{}}"));
+    try testing.expectEqual(0, coverage.branches.count());
+    try expectReplayKind(&normal, .action, "{\"status\":\"rejected\",\"reason\":\"zero_deposit\"}", "matched");
+    try testing.expectEqualSlices(u64, &.{ 1, 0, 0 }, coverage.action_counts);
+    try testing.expectEqual(0, independent.branches.count());
+    try testing.expectEqualSlices(u64, &.{ 0, 0, 0 }, independent.action_counts);
+
+    try normal.begin(.action, deposit);
+    try expectReplayKind(&normal, .action, eleven, "matched");
+    try normal.begin(.action, deposit);
+    try expectReplayKind(&normal, .action, eleven, "field_mismatch");
+    try testing.expectError(error.ReplayTerminated, normal.begin(.action, freeze));
+    try testing.expectEqualSlices(u64, &.{ 3, 0, 0 }, coverage.action_counts);
+    try testing.expectEqual(2, coverage.snapshots);
+    try testing.expect(!coverage.fields[0].varied);
+
+    {
+        var replay = try Replay.startCovered(&bundle.module, testing.allocator, &coverage, .normal);
+        defer replay.deinit();
+        try replay.begin(.init, "[20,0]");
+        try expectReplayKind(&replay, .init, twenty, "matched");
+        try replay.begin(.action, deposit);
+        try expectReplayKind(&replay, .action, twenty_one, "matched");
+        // The second action was evaluated but never executed by the host.
+        try replay.begin(.action, freeze);
+    }
+    for ([_]saul.conformance.coverage.Purpose{ .shrink, .witness, .setup }) |purpose| {
+        var replay = try Replay.startCovered(&bundle.module, testing.allocator, &coverage, purpose);
+        defer replay.deinit();
+        try replay.begin(.init, "[10,0]");
+        try expectReplayKind(&replay, .init, ten, "matched");
+        try replay.begin(.action, freeze);
+        try expectReplayKind(&replay, .action, "{\"status\":\"accepted\",\"state\":{\"balance\":10,\"min_balance\":0,\"frozen\":true}}", "matched");
+    }
+    try testing.expectEqualSlices(u64, &.{ 4, 0, 0 }, coverage.action_counts);
+    try testing.expectEqual(3, coverage.snapshots);
+    try testing.expect(coverage.fields[0].varied);
+    try testing.expect(!coverage.fields[2].varied);
+
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    try coverage.writeReport(bundle.sources, &output.writer);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const report = try codec.parse(arena.allocator(), output.written());
+    const branches = (try codec.field(report, "branches")).array.items;
+    var failures: usize = 0;
+    var matched_arms: usize = 0;
+    for (branches) |branch| {
+        try testing.expectEqualStrings("deposit", (try codec.field(branch, "action")).string);
+        try testing.expectEqualStrings("Account.step", (try codec.field(branch, "declaration")).string);
+        const span = try codec.field(branch, "span");
+        try testing.expectEqualStrings("PROOF", (try codec.field(span, "source")).string);
+        const offset = try std.fmt.parseInt(usize, (try codec.field(span, "start")).number_string, 10);
+        const kind = (try codec.field(branch, "kind")).string;
+        if (std.mem.eql(u8, kind, "guard") and std.mem.eql(u8, (try codec.field(branch, "outcome")).number_string, "0")) {
+            try testing.expect(std.mem.startsWith(u8, proof[offset..], "guard amount > 0"));
+            try testing.expectEqualStrings("1", (try codec.field(branch, "count")).number_string);
+            failures += 1;
+        }
+        if (std.mem.eql(u8, kind, "match_arm")) {
+            try testing.expect(std.mem.startsWith(u8, proof[offset..], "on deposit"));
+            try testing.expectEqualStrings("4", (try codec.field(branch, "count")).number_string);
+            matched_arms += 1;
+        }
+    }
+    try testing.expectEqual(1, failures);
+    try testing.expectEqual(1, matched_arms);
+}

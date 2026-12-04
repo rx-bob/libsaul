@@ -148,7 +148,7 @@ pub const Desugarer = struct {
                 try ctor_fields.append(allocator, .{ .name = param_sym, .ty = param_type });
                 try action_params.append(allocator, .{ .name = param_sym, .ty = param_type });
             }
-            try constructors.append(allocator, .{ .name = ctor_sym, .fields = try ctor_fields.toOwnedSlice(allocator) });
+            try constructors.append(allocator, .{ .name = ctor_sym, .fields = try ctor_fields.toOwnedSlice(allocator), .span = action_node.span });
             try actions.append(allocator, .{ .name = action_node.name, .ctor = ctor_sym, .params = try action_params.toOwnedSlice(allocator) });
         }
         const action_decl = try self.module.addTypeDecl(.{ .name = action_sym, .kind = .sum, .constructors = try constructors.toOwnedSlice(allocator), .role = self.role, .span = node.span });
@@ -355,7 +355,7 @@ pub const Desugarer = struct {
             }
             const action_pattern = core.Pattern{ .constructor = .{ .name = action.ctor, .fields = try binders.toOwnedSlice(self.module.allocator()) } };
             const expr = try branch_context.lowerBlock(handler_body, true, machine.state);
-            try arms.append(self.module.allocator(), .{ .pattern = action_pattern, .value = expr });
+            try arms.append(self.module.allocator(), .{ .pattern = action_pattern, .value = expr, .span = member.span });
         }
         const act_sym = try self.module.intern("act");
         const act_expr = try self.module.addExpression(.{ .variable = act_sym });
@@ -929,7 +929,7 @@ const ExprContext = struct {
             } else if (arm.kind == .elsif_arm) {
                 const nested_cond = try self.lowerProp(l.ast.child(arm_id, 0).?);
                 const nested_then = try self.lowerBlock(l.ast.child(arm_id, 1).?, false, expected);
-                else_expr = try l.module.addExpression(.{ .if_expr = .{ .condition = nested_cond, .then_expr = nested_then, .else_expr = else_expr } });
+                else_expr = try l.module.addExpressionWithSpan(.{ .if_expr = .{ .condition = nested_cond, .then_expr = nested_then, .else_expr = else_expr } }, arm.span);
             }
         }
         return l.module.addExpressionWithSpan(.{ .if_expr = .{ .condition = condition, .then_expr = then_expr, .else_expr = else_expr } }, node.span);
@@ -946,13 +946,13 @@ const ExprContext = struct {
             const arm = l.ast.get(arm_id);
             if (arm.kind == .else_arm) {
                 const body = try self.lowerBlock(l.ast.child(arm_id, 0).?, false, expected);
-                try arms.append(l.module.allocator(), .{ .pattern = .wildcard, .value = body });
+                try arms.append(l.module.allocator(), .{ .pattern = .wildcard, .value = body, .span = arm.span });
             } else if (arm.kind == .match_arm) {
                 const pattern_id = l.ast.child(arm_id, 0).?;
                 const body_id = l.ast.child(arm_id, 1).?;
                 const pattern = try self.lowerPattern(pattern_id, subject_type);
                 const body = try self.lowerBlock(body_id, false, expected);
-                try arms.append(l.module.allocator(), .{ .pattern = pattern, .value = body });
+                try arms.append(l.module.allocator(), .{ .pattern = pattern, .value = body, .span = arm.span });
             }
         }
         return l.module.addExpressionWithSpan(.{ .match_expr = .{ .value = subject, .arms = try arms.toOwnedSlice(l.module.allocator()) } }, node.span);
@@ -1041,7 +1041,7 @@ const ExprContext = struct {
             const success = try self.lowerBlockAt(id, index + 1, wrap_accepted, expected);
             const reason = try self.lowerExpr(l.ast.child(stmt_id, 1).?, null);
             const rejected = try l.module.addExpression(.{ .constructor = .{ .name = try l.module.intern("StepResult.rejected"), .args = try l.module.allocator().dupe(core.ExprId, &.{reason}) } });
-            return l.module.addExpressionWithSpan(.{ .if_expr = .{ .condition = condition, .then_expr = success, .else_expr = rejected } }, stmt.span);
+            return l.module.addExpressionWithSpan(.{ .if_expr = .{ .condition = condition, .then_expr = success, .else_expr = rejected, .is_guard = true } }, stmt.span);
         }
         if (stmt.kind == .reject_stmt) {
             const reason = try self.lowerExpr(l.ast.child(stmt_id, 0).?, null);

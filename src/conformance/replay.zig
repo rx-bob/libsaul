@@ -3,6 +3,7 @@ const ir = @import("../ir/core.zig");
 const eval = @import("../kernel/eval.zig");
 const runtime = @import("../kernel/value.zig");
 const codec = @import("json_codec.zig");
+const coverage = @import("coverage.zig");
 
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
@@ -16,6 +17,7 @@ const Pending = struct {
     operation: Operation,
     action: ?ir.SymId,
     expected: codec.Outcome,
+    branches: []const eval.Branch,
 };
 
 pub const Session = struct {
@@ -26,6 +28,8 @@ pub const Session = struct {
     state: ?Value = null,
     pending: ?Pending = null,
     terminated: bool = false,
+    coverage_run: ?*coverage.Run = null,
+    purpose: coverage.Purpose = .normal,
 
     pub fn start(module: *ir.CoreModule, allocator: Allocator, name: []const u8) Error!Session {
         return .{
@@ -34,6 +38,14 @@ pub const Session = struct {
             .allocator = allocator,
             .state_memory = Arena.init(allocator),
         };
+    }
+
+    pub fn startCovered(module: *ir.CoreModule, allocator: Allocator, run: *coverage.Run, purpose: coverage.Purpose) Error!Session {
+        if (module != run.module) return error.InvalidValue;
+        var session = try start(module, allocator, module.interner.get(run.machine.name));
+        session.purpose = purpose;
+        session.coverage_run = run;
+        return session;
     }
 
     pub fn deinit(self: *Session) void {
@@ -70,6 +82,8 @@ pub const Session = struct {
         const scratch = memory.allocator();
         const json = try codec.parse(scratch, input);
         var evaluator = eval.Evaluator.init(self.module, scratch);
+        var branches: std.ArrayList(eval.Branch) = .empty;
+        if (operation == .action and self.coverage_run != null and self.purpose == .normal) evaluator.branches = &branches;
         var action_name: ?ir.SymId = null;
         const result = switch (operation) {
             .init => try evaluator.call(self.machine.init_fn, try codec.decodeArgs(self.module, scratch, self.machine, json)),
@@ -78,7 +92,7 @@ pub const Session = struct {
                 action_name = action.variant.name;
                 // Evaluation can reuse values from the input state. Copy that state
                 // into the pending arena so the old arena can be released at commit.
-                const state = try copyValue(scratch, self.state.?);
+                const state = try self.state.?.clone(&memory);
                 break :result try evaluator.call(self.machine.step_fn, &.{ state, action });
             },
         };
@@ -87,6 +101,7 @@ pub const Session = struct {
             .operation = operation,
             .action = action_name,
             .expected = try codec.outcome(self.module, result),
+            .branches = branches.items,
         };
     }
 
@@ -105,6 +120,12 @@ pub const Session = struct {
         var verdict: Verdict = .{ .action = name };
         try verdict.compare(self.module, scratch, pending.expected, observation);
         const bytes = try verdict.encode(self.module, self.allocator);
+        errdefer self.allocator.free(bytes);
+        if (self.purpose == .normal) {
+            if (self.coverage_run) |run| {
+                if (pending.action) |action| try run.observe(action, pending.branches, observation);
+            }
+        }
 
         if (verdict.kind != .matched) {
             self.terminated = true;
@@ -126,29 +147,6 @@ pub const Session = struct {
         return bytes;
     }
 };
-
-fn copyValue(allocator: Allocator, value: Value) Error!Value {
-    return switch (value) {
-        .record => |fields| record: {
-            const copy = try allocator.alloc(runtime.Field, fields.len);
-            for (fields, copy) |field, *out| {
-                out.* = .{ .name = field.name, .value = try copyValue(allocator, field.value) };
-            }
-            break :record .{ .record = copy };
-        },
-        .variant => |variant| variant: {
-            const copy = try allocator.alloc(Value, variant.args.len);
-            for (variant.args, copy) |arg, *out| out.* = try copyValue(allocator, arg);
-            break :variant .{ .variant = .{ .name = variant.name, .args = copy } };
-        },
-        .big_nat, .big_int => |number| number: {
-            var copy = number;
-            copy.limbs = try allocator.dupe(std.math.big.Limb, number.limbs);
-            break :number if (value == .big_nat) .{ .big_nat = copy } else .{ .big_int = copy };
-        },
-        else => value,
-    };
-}
 
 const PathPart = union(enum) { field: []const u8, index: usize };
 const Evidence = union(enum) { none, text: []const u8, value: Value };

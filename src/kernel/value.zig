@@ -16,6 +16,31 @@ pub const Value = union(enum) {
     record: []const Field,
     variant: Variant,
 
+    /// Copies all backing storage into the supplied value arena.
+    pub fn clone(value: Value, arena: *std.heap.ArenaAllocator) std.mem.Allocator.Error!Value {
+        const allocator = arena.allocator();
+        return switch (value) {
+            .record => |fields| record: {
+                const copy = try allocator.alloc(Field, fields.len);
+                for (fields, copy) |entry, *out| {
+                    out.* = .{ .name = entry.name, .value = try entry.value.clone(arena) };
+                }
+                break :record .{ .record = copy };
+            },
+            .variant => |variant| variant: {
+                const copy = try allocator.alloc(Value, variant.args.len);
+                for (variant.args, copy) |arg, *out| out.* = try arg.clone(arena);
+                break :variant .{ .variant = .{ .name = variant.name, .args = copy } };
+            },
+            .big_nat, .big_int => |number| number: {
+                var copy = number;
+                copy.limbs = try allocator.dupe(std.math.big.Limb, number.limbs);
+                break :number if (value == .big_nat) .{ .big_nat = copy } else .{ .big_int = copy };
+            },
+            else => value,
+        };
+    }
+
     pub fn field(self: Value, name: ir.SymId) ?Value {
         if (self != .record) return null;
         for (self.record) |entry| if (entry.name == name) return entry.value;
