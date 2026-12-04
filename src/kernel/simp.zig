@@ -627,6 +627,10 @@ pub const Context = struct {
         defer checker.deinit();
         checker.fuel = self.fuel;
         checker.proof_budget = self.proof_budget;
+        defer {
+            self.fuel = checker.fuel;
+            self.proof_budget = checker.proof_budget;
+        }
         try checker.bindings.appendSlice(self.allocator, self.bindings.items);
         for (self.facts.items, 0..) |fact, index| if (index != excluded) try checker.facts.append(self.allocator, fact);
         return checker.proveFormula(goal, 0, depth + 1);

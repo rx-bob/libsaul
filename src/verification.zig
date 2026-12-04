@@ -33,7 +33,8 @@ pub fn run(bundle: *Bundle, io: std.Io) std.mem.Allocator.Error!bool {
                     obligation = invariant.step;
                 }
             }
-            if (try counterexample.find(io, module, module.allocator(), obligation.proposition, obligation.binders)) |bindings| {
+            const domain: counterexample.StateDomain = if (law.invariant != null) .reachable else .universal;
+            if (try counterexample.find(io, module, module.allocator(), obligation.proposition, obligation.binders, domain)) |bindings| {
                 diagnostic.kind = .counterexample;
                 diagnostic.counterexample = .{ .summary = bindings, .bindings_json = bindings };
             }

@@ -198,6 +198,9 @@ const Verifier = struct {
         const rewrite = self.module.proofs.items[@intFromEnum(proof_id)].rewrite;
         const law_index_found = findLaw(self.module, rewrite.law) orelse return false;
         const law = self.module.laws.items[law_index_found];
+        // An invariant only holds on reachable states. Its predicate is not
+        // a theorem over every value of the machine's state record.
+        if (law.invariant != null) return false;
         if (law.role == .proof or (law.role == .laws and !self.verified.contains(law.name))) return false;
         var binders: std.ArrayList(core.Param) = .empty;
         defer binders.deinit(self.allocator);

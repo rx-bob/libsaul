@@ -4,8 +4,10 @@ const eval = @import("../kernel/eval.zig");
 const codec = @import("json_codec.zig");
 const generator = @import("generator.zig");
 
+pub const StateDomain = enum { universal, reachable };
+
 /// Returns a canonical JSON object of concrete bindings, if they falsify the goal.
-pub fn find(io: std.Io, module: *const ir.CoreModule, allocator: std.mem.Allocator, goal: ir.PropId, params: []const ir.Param) std.mem.Allocator.Error!?[]const u8 {
+pub fn find(io: std.Io, module: *const ir.CoreModule, allocator: std.mem.Allocator, goal: ir.PropId, params: []const ir.Param, domain: StateDomain) std.mem.Allocator.Error!?[]const u8 {
     const clock: std.Io.Clock = .awake;
     const start = clock.now(io);
     var random = std.Random.Xoroshiro128.init(0x7361756c);
@@ -25,7 +27,7 @@ pub fn find(io: std.Io, module: *const ir.CoreModule, allocator: std.mem.Allocat
         _ = scratch.reset(.retain_capacity);
         const temporary = scratch.allocator();
         const bindings = try temporary.alloc(eval.Binding, quantify.items.len);
-        if (!try assign(module, temporary, random.random(), quantify.items, bindings, attempt)) continue;
+        if (!try assign(module, temporary, random.random(), quantify.items, bindings, attempt, domain)) continue;
         var evaluator = eval.Evaluator.init(module, temporary);
         evaluator.fuel = 128;
         const passed = evaluator.check(proposition, bindings) catch |err| switch (err) {
@@ -47,11 +49,11 @@ pub fn find(io: std.Io, module: *const ir.CoreModule, allocator: std.mem.Allocat
     return null;
 }
 
-fn assign(module: *const ir.CoreModule, allocator: std.mem.Allocator, random: std.Random, params: []const ir.Param, bindings: []eval.Binding, attempt: usize) std.mem.Allocator.Error!bool {
+fn assign(module: *const ir.CoreModule, allocator: std.mem.Allocator, random: std.Random, params: []const ir.Param, bindings: []eval.Binding, attempt: usize, domain: StateDomain) std.mem.Allocator.Error!bool {
     var edges: std.ArrayList(codec.Value) = .empty;
     for (params, bindings, 0..) |parameter, *binding, index| {
         const value: codec.Value = value: {
-            for (module.machines.items) |machine| {
+            if (domain == .reachable) for (module.machines.items) |machine| {
                 if (parameter.ty != machine.state_type) continue;
                 const trace = generator.generateTrace(module, allocator, machine, random, @intCast(attempt % 3), true) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -63,7 +65,7 @@ fn assign(module: *const ir.CoreModule, allocator: std.mem.Allocator, random: st
                     if (step.expected == .accepted) state = step.expected.accepted;
                 }
                 break :value state;
-            }
+            };
             if (attempt < 8) {
                 const ty = module.types.items[@backingInt(parameter.ty)];
                 if (ty.builtin) |builtin| switch (builtin) {

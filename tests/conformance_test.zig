@@ -111,7 +111,7 @@ test "canonical JSON round trips nested ADTs, symbols, and i64 boundaries" {
         .name = try module.intern("Result"),
         .kind = .application,
         .decl = result_decl,
-        .type_args = try allocator.dupe(saul.ir.core.TypeId, &.{builtin(&module, .nat).?, builtin(&module, .symbol).?}),
+        .type_args = try allocator.dupe(saul.ir.core.TypeId, &.{ builtin(&module, .nat).?, builtin(&module, .symbol).? }),
     });
     const option_decl = findTypeDecl(&module, "Option").?;
     const list_decl = findTypeDecl(&module, "List").?;
@@ -161,7 +161,7 @@ fn findTypeDecl(module: *const saul.ir.core.CoreModule, name: []const u8) ?u32 {
 
 fn builtin(module: *const saul.ir.core.CoreModule, kind: saul.ir.core.BuiltinType) ?saul.ir.core.TypeId {
     for (module.types.items, 0..) |ty, index| {
-        if (ty.builtin == kind) return @enumFromInt(index);
+        if (ty.builtin == kind) return @fromBackingInt(@intCast(index));
     }
     return null;
 }
@@ -170,8 +170,11 @@ fn findApplication(module: *const saul.ir.core.CoreModule, name: []const u8, arg
     for (module.types.items, 0..) |ty, index| {
         if (ty.kind != .application or ty.type_args.len != args.len or !std.mem.eql(u8, module.interner.get(ty.name), name)) continue;
         var matches = true;
-        for (ty.type_args, args) |actual, expected| if (actual != expected) { matches = false; break; };
-        if (matches) return @enumFromInt(index);
+        for (ty.type_args, args) |actual, expected| if (actual != expected) {
+            matches = false;
+            break;
+        };
+        if (matches) return @fromBackingInt(@intCast(index));
     }
     return null;
 }
@@ -255,7 +258,7 @@ test "counterexample search distinguishes a false law from an unclosed true law"
     const true_goal = try module.addProposition(.{ .eq = .{ .lhs = variable, .rhs = variable } });
     const params = [_]core.Param{.{ .name = name, .ty = @fromBackingInt(@intCast(1)) }};
     const allocator = module.allocator();
-    const witness = try saul.conformance.counterexample.find(testing.io, &module, allocator, false_goal, &params);
+    const witness = try saul.conformance.counterexample.find(testing.io, &module, allocator, false_goal, &params, .universal);
     try testing.expectEqualStrings("{\"n\":1}", witness.?);
-    try testing.expectEqual(null, try saul.conformance.counterexample.find(testing.io, &module, allocator, true_goal, &params));
+    try testing.expectEqual(null, try saul.conformance.counterexample.find(testing.io, &module, allocator, true_goal, &params, .universal));
 }

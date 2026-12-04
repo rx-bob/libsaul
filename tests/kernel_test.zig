@@ -192,3 +192,52 @@ test "Int literals keep their context and elsif preserves branch order" {
     }
     return error.NoChooseFunction;
 }
+
+test "proved invariant does not imply its predicate for arbitrary records" {
+    const source =
+        \\machine Gauge
+        \\  field value: Nat
+        \\  init()
+        \\  action keep()
+        \\  invariant :positive do |state: Gauge|
+        \\    state.value > 0
+        \\  end
+        \\end
+        \\implement Gauge
+        \\  def init() : StepResult(Gauge)
+        \\    StepResult.accepted(Gauge.new(value: 1))
+        \\  end
+        \\  on keep() do
+        \\    self
+        \\  end
+        \\end
+        \\proof :positive do
+        \\  init do
+        \\    qed
+        \\  end
+        \\  step do |state, act, ih|
+        \\    case act
+        \\    when GaugeAction.keep
+        \\      qed
+        \\    end
+        \\  end
+        \\end
+        \\law :arbitrary_positive do |state: Gauge|
+        \\  state.value > 0
+        \\end
+        \\proof :arbitrary_positive do |state|
+        \\  rewrite positive(state)
+        \\  qed
+        \\end
+        \\
+    ;
+    var bundle = try Bundle.compileSingle(testing.allocator, "gauge.saul", source);
+    defer bundle.deinit();
+    try verify(&bundle, false);
+    try testing.expectEqual(@as(usize, 1), bundle.diagnostics.len());
+    const diagnostic = bundle.diagnostics.slice()[0];
+    try testing.expectEqual(saul.ir.diagnostics.DiagnosticKind.counterexample, diagnostic.kind);
+    try testing.expectEqualStrings("{\"state\":{\"value\":0}}", diagnostic.counterexample.?.bindings_json.?);
+    const failed_law = bundle.module.laws.items[diagnostic.failed_law.?];
+    try testing.expectEqualStrings("arbitrary_positive", bundle.module.interner.get(failed_law.name));
+}
