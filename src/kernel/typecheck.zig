@@ -221,7 +221,10 @@ const Checker = struct {
         if (expected) |expected_type| try self.seedSubstitutions(decl, found.decl_index, expected_type, substitutions, span);
         if (args.len != found.constructor.fields.len) try self.errorAt(span, "constructor '{s}' expects {d} argument(s), got {d}", .{ self.symbol(name), found.constructor.fields.len, args.len });
         for (args, 0..) |arg, i| {
-            const arg_type = try self.infer(arg, locals, type_parameter_count, null) orelse continue;
+            const expected_arg = if (i < found.constructor.fields.len)
+                try self.substitute(found.constructor.fields[i].ty, substitutions, span)
+            else null;
+            const arg_type = try self.infer(arg, locals, type_parameter_count, expected_arg) orelse continue;
             if (i < found.constructor.fields.len) try self.unify(found.constructor.fields[i].ty, arg_type, substitutions, span);
         }
         if (decl.params.len == 0) return self.typeForDeclaration(found.decl_index);

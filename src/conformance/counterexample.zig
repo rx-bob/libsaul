@@ -66,8 +66,8 @@ fn assign(module: *const ir.CoreModule, allocator: std.mem.Allocator, random: st
                 }
                 break :value state;
             };
-            if (attempt < 8) {
-                const ty = module.types.items[@backingInt(parameter.ty)];
+            const ty = module.types.items[@backingInt(parameter.ty)];
+            if (attempt < 8 and ty.bounds == null) {
                 if (ty.builtin) |builtin| switch (builtin) {
                     .nat => break :value .{ .nat = @intFromBool((attempt & (@as(usize, 1) << @intCast(index % 3))) != 0) },
                     .int => break :value .{ .int = @as(i64, @intCast((attempt + index) % 3)) - 1 },

@@ -1635,3 +1635,103 @@ test "router actions use the live pre-effect world and reject supplied projectio
     try expectContains(effect, "\"$variant\":\"ok\",\"$args\":[0]");
     try expectReplayKind(&replay, .action, "{\"status\":\"accepted\",\"state\":{\"primary\":" ++ after ++ ",\"reverse\":" ++ after ++ "}}", "matched");
 }
+
+test "coverage only grounds bounded law parameters with in-range raw action inputs" {
+    const source =
+        \\machine QuotaCoverage
+        \\  field stored: Nat
+        \\  init()
+        \\  action submit(raw: Nat)
+        \\  law :bounded_submission do |service: QuotaCoverage, raw: Nat(0..30)|
+        \\    service.submit(raw).accepted?
+        \\  end
+        \\end
+        \\implement QuotaCoverage
+        \\  def init() : StepResult(QuotaCoverage)
+        \\    StepResult.accepted(QuotaCoverage.new(stored: 0))
+        \\  end
+        \\  on submit(raw: Nat) do
+        \\    guard raw <= 30, :capacity_out_of_range
+        \\    self.with(stored: raw)
+        \\  end
+        \\end
+        \\proof :bounded_submission do |service, raw|
+        \\  qed
+        \\end
+    ;
+    var bundle = try Bundle.compileSingle(testing.allocator, "bounded-coverage.saul", source);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    var coverage = try saul.conformance.coverage.Run.init(&bundle.module, testing.allocator, "QuotaCoverage");
+    defer coverage.deinit();
+    try testing.expectEqual(1, coverage.targets.len);
+    try testing.expect(coverage.targets[0].unsupported == null);
+    var replay = try saul.conformance.replay.Session.startCovered(&bundle.module, testing.allocator, &coverage, .normal);
+    defer replay.deinit();
+    try replay.begin(.init, "[]");
+    try expectReplayKind(&replay, .init, "{\"status\":\"accepted\",\"state\":{\"stored\":0}}", "matched");
+    try replay.begin(.action, "{\"name\":\"submit\",\"args\":[31]}");
+    try expectReplayKind(&replay, .action,
+        "{\"status\":\"rejected\",\"reason\":\"capacity_out_of_range\",\"state\":{\"stored\":0}}", "matched");
+    try testing.expectEqual(0, coverage.targets[0].count);
+    try replay.begin(.action, "{\"name\":\"submit\",\"args\":[30]}");
+    try expectReplayKind(&replay, .action, "{\"status\":\"accepted\",\"state\":{\"stored\":30}}", "matched");
+    try testing.expectEqual(1, coverage.targets[0].count);
+}
+
+test "counterexample search keeps seeded scalar probes inside bounded binders" {
+    const source =
+        \\law :positive do |n: Nat(5..9)|
+        \\  n >= 5
+        \\end
+        \\law :negative do |n: Int(-8..-2)|
+        \\  n <= -2
+        \\end
+        \\proof :positive do |n|
+        \\  qed
+        \\end
+        \\proof :negative do |n|
+        \\  qed
+        \\end
+    ;
+    var bundle = try Bundle.compileSingle(testing.allocator, "bounded-counterexample.saul", source);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    var checked: usize = 0;
+    for (bundle.module.laws.items) |law| {
+        if (law.role == .prelude) continue;
+        const counterexample = try saul.conformance.counterexample.find(testing.io, &bundle.module,
+            testing.allocator, law.proposition, law.binders, .universal);
+        defer if (counterexample) |value| testing.allocator.free(value);
+        try testing.expect(counterexample == null);
+        checked += 1;
+    }
+    try testing.expectEqual(2, checked);
+}
+
+test "constructor payloads carry numeric destination bounds through nested applications" {
+    const source =
+        \\type Box
+        \\  boxed(value: Option(Nat))
+        \\end
+        \\def widen(value: Nat(0..30)) : Box
+        \\  Box.boxed(Option.some(value))
+        \\end
+        \\def narrow(raw: Nat) : StepResult(Option(Nat(0..30)))
+        \\  guard raw <= 30, :capacity_out_of_range
+        \\  StepResult.accepted(Option.some(raw))
+        \\end
+    ;
+    var valid = try Bundle.compileSingle(testing.allocator, "constructor-bounds.saul", source);
+    defer valid.deinit();
+    try testing.expect(try saul.verify(&valid, testing.io));
+
+    const unchecked = try std.mem.replaceOwned(u8, testing.allocator, source,
+        "  guard raw <= 30, :capacity_out_of_range\n", "");
+    defer testing.allocator.free(unchecked);
+    var invalid = try Bundle.compileSingle(testing.allocator, "unchecked-constructor.saul", unchecked);
+    defer invalid.deinit();
+    try expectCompiled(&invalid);
+    try testing.expect(!try saul.verify(&invalid, testing.io));
+    try expectBoundDiagnostic(&invalid, "cannot prove value is within Nat(0..30)");
+}

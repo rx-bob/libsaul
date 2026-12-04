@@ -106,6 +106,9 @@ fn binder(module: *const ir.CoreModule, binders: []const ir.Param, expr: ir.Expr
 
 fn bindArgument(module: *const ir.CoreModule, allocator: Allocator, binders: []const ir.Param, bindings: *std.ArrayList(eval.Binding), argument: ir.ExprId, observed: Value) Allocator.Error!bool {
     const parameter = binder(module, binders, argument) orelse return true;
+    if (module.types.items[@backingInt(parameter.ty)].bounds) |bounds| {
+        if (!observed.fitsBounds(bounds)) return false;
+    }
     for (bindings.items) |binding| {
         if (binding.name == parameter.name) return binding.value.eql(observed);
     }
