@@ -268,7 +268,8 @@ const Verifier = struct {
         defer context.bindings.shrinkRetainingCapacity(binding_len);
         for (binders.items, rewrite.args) |binder, arg| {
             const arg_type = exprType(self.module, arg, typing.items) orelse return false;
-            if (!sameType(self.module, binder.ty, arg_type)) return false;
+            if (!sameType(self.module, binder.ty, arg_type) and
+                !@import("ranges.zig").isSubtype(self.module, arg_type, binder.ty)) return false;
             try context.bind(binder.name, try context.expression(arg));
         }
         var fact = try context.proposition(proposition_id);
@@ -436,13 +437,25 @@ fn seedRecordBindings(context: *simp.Context, module: *const core.CoreModule, pa
     }
 }
 fn symbolicValue(context: *simp.Context, module: *const core.CoreModule, name: core.SymId, ty: core.TypeId) Error!*simp.Term {
-    if (core.mapType(module, ty) != null) return context.makeVariable(name);
-    const decl_index = typeDeclaration(module, ty) orelse return context.makeVariable(name);
-    const decl = module.type_decls.items[decl_index];
-    if (decl.kind != .record) return context.makeVariable(name);
     const base = try context.makeVariable(name);
+    try context.assumeNumericBounds(base, ty);
+    if (core.mapType(module, ty) != null) return base;
+    const decl_index = typeDeclaration(module, ty) orelse return base;
+    const decl = module.type_decls.items[decl_index];
+    if (decl.kind != .record) return base;
+    const arguments = module.types.items[@backingInt(ty)].type_args;
     const fields = try context.allocator.alloc(simp.TermField, decl.fields.len);
-    for (decl.fields, fields) |field, *out| out.* = .{ .name = field.name, .value = try context.makeField(base, field.name) };
+    for (decl.fields, fields) |field, *out| {
+        out.* = .{ .name = field.name, .value = try context.makeField(base, field.name) };
+        const node = module.types.items[@backingInt(field.ty)];
+        if (node.kind == .parameter) {
+            if (node.param_index) |index| if (index < arguments.len) {
+                try context.assumeNumericBounds(out.value, arguments[index]);
+            };
+        } else {
+            try context.assumeNumericBounds(out.value, field.ty);
+        }
+    }
     const record = try context.allocator.create(simp.Term);
     record.* = .{ .record = fields };
     return record;
@@ -529,7 +542,7 @@ fn sameTypeDepth(module: *const core.CoreModule, left: core.TypeId, right: core.
     const b = module.types.items[ri];
     if (a.kind != b.kind) return false;
     return switch (a.kind) {
-        .builtin => a.builtin == b.builtin,
+        .builtin => a.builtin == b.builtin and std.meta.eql(a.bounds, b.bounds),
         .parameter => a.param_index == b.param_index,
         .application => blk: {
             if (a.decl != b.decl or a.type_args.len != b.type_args.len) break :blk false;

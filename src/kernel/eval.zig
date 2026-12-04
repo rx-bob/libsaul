@@ -11,6 +11,7 @@ pub const Error = std.mem.Allocator.Error || error{
     NonExhaustiveMatch,
     QuantifiedProposition,
     EvaluationLimit,
+    NumericOutOfBounds,
 };
 
 pub const Binding = struct { name: ir.SymId, value: Value };
@@ -76,7 +77,12 @@ pub const Evaluator = struct {
         if (index >= self.module.signatures.items.len) return error.MissingDefinition;
         const signature = self.module.signatures.items[index];
         if (signature.params.len != args.len) return error.InvalidArgument;
-        if (signature.role == .prelude) return self.builtin(self.module.interner.get(signature.name), args);
+        for (signature.params, args) |param, arg| try self.checkBounds(param.ty, arg);
+        if (signature.role == .prelude) {
+            const result = try self.builtin(self.module.interner.get(signature.name), args);
+            try self.checkBounds(signature.result, result);
+            return result;
+        }
         for (self.module.definitions.items) |definition| {
             if (definition.sig != id) continue;
             const body = definition.body orelse continue;
@@ -93,9 +99,17 @@ pub const Evaluator = struct {
                 self.declaration = caller;
                 self.call_depth -= 1;
             }
-            return self.expression(body, &bindings);
+            const result = try self.expression(body, &bindings);
+            try self.checkBounds(signature.result, result);
+            return result;
         }
         return error.MissingDefinition;
+    }
+
+    fn checkBounds(self: *const Evaluator, ty: ir.TypeId, value: Value) Error!void {
+        if (self.module.types.items[@backingInt(ty)].bounds) |bounds| {
+            if (!value.fitsBounds(bounds)) return error.NumericOutOfBounds;
+        }
     }
 
     pub fn check(self: *Evaluator, id: ir.PropId, bindings: []const Binding) Error!bool {

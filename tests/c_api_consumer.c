@@ -154,7 +154,7 @@ static void test_machine_description(void) {
     saul_bundle_free(bundle);
     assert(first.ptr && second.ptr && first.len == second.len);
     assert(memcmp(first.ptr, second.ptr, first.len) == 0);
-    assert(contains(first, "\"schema_version\":{\"major\":1,\"minor\":1}"));
+    assert(contains(first, "\"schema_version\":{\"major\":1,\"minor\":2}"));
     assert(contains(first, "\"machine\":\"Account\""));
     assert(contains(first, "\"init\":[{\"name\":\"initial\",\"type\":0},{\"name\":\"minimum\",\"type\":0}]"));
     assert(contains(first, "\"id\":0,\"kind\":\"scalar\",\"name\":\"Nat\""));

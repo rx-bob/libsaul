@@ -209,7 +209,7 @@ const Checker = struct {
         const right = right_module.types.items[ri];
         if (left.kind != right.kind) return false;
         switch (left.kind) {
-            .builtin => return left.builtin != null and left.builtin == right.builtin,
+            .builtin => return left.builtin != null and left.builtin == right.builtin and std.meta.eql(left.bounds, right.bounds),
             .parameter => return left.param_index != null and left.param_index == right.param_index,
             .application => {
                 if (left.decl == null or right.decl == null or left.type_args.len != right.type_args.len) return false;

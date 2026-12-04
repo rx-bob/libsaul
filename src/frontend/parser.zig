@@ -369,6 +369,14 @@ pub const Parser = struct {
         const name = try self.expectIdentifier("expected type name");
         if (self.current.kind != .l_paren) return self.node(.type_name, name.span, name.lexeme, "", &.{});
         _ = self.advance();
+        if (std.mem.eql(u8, name.lexeme, "Nat") or std.mem.eql(u8, name.lexeme, "Int")) {
+            const lower = try self.parseRangeEndpoint();
+            _ = try self.expect(.dot, "expected '..' between bounds");
+            _ = try self.expect(.dot, "expected '..' between bounds");
+            const upper = try self.parseRangeEndpoint();
+            const end = try self.expect(.r_paren, "expected ')' after integer bounds");
+            return self.node(.type_range, self.join(name.span, end.span), name.lexeme, "", &.{ lower, upper });
+        }
         var kids: std.ArrayListUnmanaged(NodeId) = .empty;
         while (self.current.kind != .r_paren and self.current.kind != .eof) {
             try kids.append(self.allocator, try self.parseTypeExpr());
@@ -377,6 +385,14 @@ pub const Parser = struct {
         }
         const end = try self.expect(.r_paren, "expected ')' in type application");
         return self.node(.type_apply, self.join(name.span, end.span), name.lexeme, "", kids.items);
+    }
+
+    fn parseRangeEndpoint(self: *Parser) !NodeId {
+        const start = self.current;
+        const negative = start.kind == .minus;
+        if (negative) _ = self.advance();
+        const value = try self.expect(.integer, "expected integer bound");
+        return self.node(.integer, self.join(start.span, value.span), value.lexeme, if (negative) "-" else "", &.{});
     }
 
     fn parseBlock(self: *Parser, stops: []const Kind) !NodeId {

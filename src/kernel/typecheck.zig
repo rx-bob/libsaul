@@ -1,6 +1,7 @@
 const std = @import("std");
 const core = @import("../ir/core.zig");
 const diag = @import("../ir/diagnostics.zig");
+const ranges = @import("ranges.zig");
 
 const TypeId = core.TypeId;
 const SymId = core.SymId;
@@ -15,13 +16,14 @@ pub fn check(module: *const core.CoreModule, diagnostics: *diag.DiagnosticBag) s
     return diagnostics.len() == start;
 }
 
-const Binding = struct { name: SymId, ty: TypeId };
+const Binding = struct { name: SymId, ty: TypeId, interval: ?ranges.Interval = null };
 const Substitutions = struct { items: []?TypeId, allocator: std.mem.Allocator };
 
 const Checker = struct {
     module: *const core.CoreModule,
     diagnostics: *diag.DiagnosticBag,
     allocator: std.mem.Allocator,
+    facts: std.ArrayList(ranges.Fact) = .empty,
 
     fn errorAt(self: *Checker, span: ?@import("../ir/span.zig").Span, comptime format: []const u8, args: anytype) std.mem.Allocator.Error!void {
         try self.diagnostics.append(.{ .kind = .type_error, .span = span, .message = try std.fmt.allocPrint(self.allocator, format, args) });
@@ -148,15 +150,28 @@ const Checker = struct {
             .call => |call| try self.inferCall(call.function, call.args, locals, type_parameter_count, span),
             .let_bind => |binding| blk: {
                 const value_type = try self.infer(binding.value, locals, type_parameter_count, null) orelse break :blk null;
-                try locals.append(self.allocator, .{ .name = binding.name, .ty = value_type });
+                const interval = if (ranges.numericBase(self.module, value_type) != null)
+                    ranges.infer(self.module, binding.value, value_type, locals.items, self.facts.items)
+                else null;
+                try locals.append(self.allocator, .{ .name = binding.name, .ty = value_type, .interval = interval });
                 defer locals.items.len -= 1;
                 break :blk try self.infer(binding.body, locals, type_parameter_count, expected);
             },
             .if_expr => |conditional| blk: {
                 try self.checkProp(conditional.condition, locals, type_parameter_count);
+                const before = self.facts.items.len;
+                defer self.facts.shrinkRetainingCapacity(before);
+                try self.facts.append(self.allocator, .{ .condition = conditional.condition, .taken = true, .locals_len = locals.items.len });
                 const then_type = try self.infer(conditional.then_expr, locals, type_parameter_count, expected) orelse break :blk null;
+                self.facts.shrinkRetainingCapacity(before);
+                try self.facts.append(self.allocator, .{ .condition = conditional.condition, .taken = false, .locals_len = locals.items.len });
                 const else_type = try self.infer(conditional.else_expr, locals, type_parameter_count, expected) orelse break :blk null;
-                if (!self.sameType(then_type, else_type)) try self.typeMismatch(span, then_type, else_type, "if branches");
+                if (self.sameType(then_type, else_type)) break :blk then_type;
+                if (ranges.numericCompatible(self.module, then_type, else_type)) {
+                    const base = ranges.numericBase(self.module, then_type).?;
+                    break :blk @fromBackingInt(if (base == .nat) @as(u32, 1) else 2);
+                }
+                try self.typeMismatch(span, then_type, else_type, "if branches");
                 break :blk then_type;
             },
             .expect_effect => |expectation| blk: {
@@ -178,6 +193,17 @@ const Checker = struct {
             .match_expr => |match| try self.inferMatch(match.value, match.arms, locals, type_parameter_count, expected, span),
         };
         if (actual) |ty| if (expected) |expected_type| if (!self.sameType(ty, expected_type)) {
+            if (ranges.isSubtype(self.module, ty, expected_type)) return expected_type;
+            if (ranges.numericCompatible(self.module, ty, expected_type)) {
+                if (self.module.types.items[@backingInt(expected_type)].bounds) |bounds| {
+                    const interval = ranges.infer(self.module, expr_id, ty, locals.items, self.facts.items);
+                    if (interval.within(bounds)) return expected_type;
+                    try self.errorAt(span, "cannot prove value is within {s}({d}..{d})", .{
+                        self.typeName(expected_type), bounds.lower, bounds.upper,
+                    });
+                    return null;
+                }
+            }
             try self.typeMismatch(span, expected_type, ty, "expression");
             return null;
         };
@@ -383,9 +409,11 @@ const Checker = struct {
         const name = self.symbol(sig.name);
         const map_call = std.mem.startsWith(u8, name, core.map_lookup_prefix) or std.mem.startsWith(u8, name, core.map_update_prefix);
         for (args, 0..) |arg, i| {
-            const expected = if (map_call and i < sig.params.len) sig.params[i].ty else null;
+            const expected = if (i < sig.params.len and (map_call or ranges.numericBase(self.module, sig.params[i].ty) != null))
+                sig.params[i].ty
+            else null;
             const actual = try self.infer(arg, locals, type_parameter_count, expected) orelse continue;
-            if (i < sig.params.len and !map_call) try self.unifyFunction(sig.params[i].ty, actual, substitutions, span);
+            if (i < sig.params.len and expected == null) try self.unifyFunction(sig.params[i].ty, actual, substitutions, span);
         }
         for (substitutions, 0..) |replacement, i| if (replacement == null) {
             try self.errorAt(span, "cannot infer type argument '{s}' for function '{s}'", .{ self.symbol(sig.type_params[i].name), self.symbol(sig.name) });
@@ -625,12 +653,12 @@ const Checker = struct {
             .eq => |equality| {
                 const lhs = try self.infer(equality.lhs, locals, type_parameter_count, null);
                 const rhs = try self.infer(equality.rhs, locals, type_parameter_count, null);
-                if (lhs) |left| if (rhs) |right| if (!self.sameType(left, right)) try self.typeMismatch(span, left, right, "equality");
+                if (lhs) |left| if (rhs) |right| if (!self.sameType(left, right) and !ranges.numericCompatible(self.module, left, right)) try self.typeMismatch(span, left, right, "equality");
             },
             .neq => |equality| {
                 const lhs = try self.infer(equality.lhs, locals, type_parameter_count, null);
                 const rhs = try self.infer(equality.rhs, locals, type_parameter_count, null);
-                if (lhs) |left| if (rhs) |right| if (!self.sameType(left, right)) try self.typeMismatch(span, left, right, "equality");
+                if (lhs) |left| if (rhs) |right| if (!self.sameType(left, right) and !ranges.numericCompatible(self.module, left, right)) try self.typeMismatch(span, left, right, "equality");
             },
             .and_prop => |binary| {
                 try self.checkProp(binary.lhs, locals, type_parameter_count);
@@ -642,6 +670,9 @@ const Checker = struct {
             },
             .implies_prop => |binary| {
                 try self.checkProp(binary.lhs, locals, type_parameter_count);
+                const before = self.facts.items.len;
+                defer self.facts.shrinkRetainingCapacity(before);
+                try self.facts.append(self.allocator, .{ .condition = binary.lhs, .taken = true, .locals_len = locals.items.len });
                 try self.checkProp(binary.rhs, locals, type_parameter_count);
             },
             .not_prop => |child| try self.checkProp(child, locals, type_parameter_count),
@@ -722,7 +753,7 @@ const Checker = struct {
         const right = self.module.types.items[right_index];
         if (left.kind != right.kind) return false;
         switch (left.kind) {
-            .builtin => return left.builtin != null and left.builtin == right.builtin,
+            .builtin => return left.builtin != null and left.builtin == right.builtin and std.meta.eql(left.bounds, right.bounds),
             .parameter => return left.param_index != null and left.param_index == right.param_index,
             .application => {
                 if (left.decl == null or right.decl == null or left.decl.? != right.decl.? or left.type_args.len != right.type_args.len) return false;

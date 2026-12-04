@@ -13,7 +13,16 @@ pub const MachineId = enum(u32) { _ };
 pub const Role = enum { prelude, laws, proof };
 pub const TypeKind = enum { builtin, sum, record, parameter, application };
 pub const BuiltinType = enum { bool, nat, int, symbol };
-pub const TypeNode = struct { name: SymId, kind: TypeKind, builtin: ?BuiltinType = null, decl: ?u32 = null, type_args: []const TypeId = &.{}, param_index: ?u16 = null };
+pub const Bounds = struct {
+    lower: i128,
+    upper: i128,
+
+    pub fn contains(self: Bounds, value: i128) bool {
+        return value >= self.lower and value <= self.upper;
+    }
+};
+
+pub const TypeNode = struct { name: SymId, kind: TypeKind, builtin: ?BuiltinType = null, bounds: ?Bounds = null, decl: ?u32 = null, type_args: []const TypeId = &.{}, param_index: ?u16 = null };
 pub const TypeParam = struct { name: SymId };
 pub const Field = struct { name: SymId, ty: TypeId };
 pub const Constructor = struct { name: SymId, fields: []const Field, span: ?Span = null };

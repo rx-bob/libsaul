@@ -58,6 +58,7 @@ pub const Inputs = struct {
         }
         var result: std.ArrayList(Value) = .empty;
         if (ty.builtin) |scalar| {
+            if (ty.bounds) |bounds| return self.boundedValues(scalar, bounds);
             switch (scalar) {
                 .bool => {
                     try self.push(&result, .{ .boolean = false });
@@ -66,6 +67,7 @@ pub const Inputs = struct {
                 .nat => {
                     try self.push(&result, .{ .nat = 0 });
                     try self.push(&result, .{ .nat = 1 });
+                    try self.rangeEdges(&result, .nat);
                     for (self.edges) |edge| if (edge == .nat) {
                         try self.push(&result, edge);
                         try self.push(&result, .{ .nat = edge.nat -| 1 });
@@ -79,6 +81,7 @@ pub const Inputs = struct {
                 },
                 .int => {
                     for ([_]i64{ 0, 1, -1 }) |number| try self.push(&result, .{ .int = number });
+                    try self.rangeEdges(&result, .int);
                     for (self.edges) |edge| if (edge == .int) {
                         try self.push(&result, edge);
                         try self.push(&result, .{ .int = edge.int -| 1 });
@@ -122,6 +125,42 @@ pub const Inputs = struct {
             else => {},
         }
         return result.items;
+    }
+
+    fn boundedValues(self: Inputs, scalar: ir.BuiltinType, bounds: ir.Bounds) Allocator.Error![]const Value {
+        var result: std.ArrayList(Value) = .empty;
+        try self.pushNumber(&result, scalar, bounds.lower);
+        try self.pushNumber(&result, scalar, bounds.upper);
+        try self.pushNumber(&result, scalar, bounds.lower + @divTrunc(bounds.upper - bounds.lower, 2));
+        for (self.edges) |edge| if (edge.fitsBounds(bounds)) {
+            if (scalar == .nat and edge == .nat) try self.push(&result, edge);
+            if (scalar == .int and edge == .int) try self.push(&result, edge);
+        };
+        var current = bounds.lower + 1;
+        while (result.items.len < self.limit and current < bounds.upper) : (current += 1) {
+            try self.pushNumber(&result, scalar, current);
+        }
+        return result.items;
+    }
+
+    fn rangeEdges(self: Inputs, result: *std.ArrayList(Value), scalar: ir.BuiltinType) Allocator.Error!void {
+        for (self.module.types.items) |node| {
+            if (result.items.len == self.limit) return;
+            if (node.builtin != scalar) continue;
+            const bounds = node.bounds orelse continue;
+            try self.pushNumber(result, scalar, bounds.lower);
+            try self.pushNumber(result, scalar, bounds.upper);
+            try self.pushNumber(result, scalar, bounds.lower - 1);
+            try self.pushNumber(result, scalar, bounds.upper + 1);
+        }
+    }
+
+    fn pushNumber(self: Inputs, result: *std.ArrayList(Value), scalar: ir.BuiltinType, value: i128) Allocator.Error!void {
+        switch (scalar) {
+            .nat => if (std.math.cast(u64, value)) |natural| try self.push(result, .{ .nat = natural }),
+            .int => if (std.math.cast(i64, value)) |integer| try self.push(result, .{ .int = integer }),
+            else => unreachable,
+        }
     }
 
     fn records(self: Inputs, definitions: []const ir.Field, scope: ?*const codec.Parameters, depth: usize) Allocator.Error![]const Value {

@@ -59,6 +59,7 @@ const SchemaType = struct {
     type_arguments: ?[]const usize = null,
     key_type: ?usize = null,
     value_type: ?usize = null,
+    bounds: ?ir.Bounds = null,
     index: ?u16 = null,
 };
 
@@ -90,7 +91,7 @@ const MachineSchema = struct {
         const next_id = self.types.items.len;
         const entry: SchemaType = switch (node.kind) {
             .record, .sum => return self.declaration(node.decl orelse return error.InvalidValue),
-            .builtin => .{ .id = next_id, .kind = .scalar, .name = self.module.interner.get(node.name) },
+            .builtin => .{ .id = next_id, .kind = .scalar, .name = self.module.interner.get(node.name), .bounds = node.bounds },
             .parameter => .{
                 .id = next_id,
                 .kind = .parameter,
@@ -121,7 +122,8 @@ const MachineSchema = struct {
         };
         for (self.types.items) |existing| {
             if (existing.kind != entry.kind or existing.declaration != entry.declaration or existing.index != entry.index or
-                existing.key_type != entry.key_type or existing.value_type != entry.value_type) continue;
+                existing.key_type != entry.key_type or existing.value_type != entry.value_type or
+                !std.meta.eql(existing.bounds, entry.bounds)) continue;
             if (!std.mem.eql(u8, existing.name orelse "", entry.name orelse "")) continue;
             if (!std.mem.eql(usize, existing.type_arguments orelse &.{}, entry.type_arguments orelse &.{})) continue;
             if (entry.type_arguments) |args| self.allocator.free(args);
@@ -179,7 +181,7 @@ pub fn describeMachineJson(module: *const ir.CoreModule, allocator: std.mem.Allo
     try schema.completeDeclarations();
     std.json.Stringify.value(.{
         .ok = true,
-        .schema_version = .{ .major = @as(u32, 1), .minor = @as(u32, 1) },
+        .schema_version = .{ .major = @as(u32, 1), .minor = @as(u32, 2) },
         .machine = module.interner.get(info.name),
         .init = init,
         .state_type = state_id,
@@ -334,16 +336,20 @@ fn decode(module: *ir.CoreModule, allocator: std.mem.Allocator, ref: TypeReferen
         if (index >= scope.args.len) return error.InvalidValue;
         return decode(module, allocator, .{ .id = scope.args[index], .parameters = scope.parent }, json, depth + 1);
     }
-    if (ty.builtin) |builtin| return switch (builtin) {
-        .bool => if (json == .bool) .{ .boolean = json.bool } else error.InvalidValue,
-        .nat => parseNumber(json, true, allocator),
-        .int => parseNumber(json, false, allocator),
-        .symbol => blk: {
-            const symbol = try field(json, "$sym");
-            if (symbol != .string or json.object.count() != 1) break :blk error.InvalidValue;
-            break :blk .{ .symbol = try module.intern(symbol.string) };
-        },
-    };
+    if (ty.builtin) |builtin| {
+        const value: Value = switch (builtin) {
+            .bool => if (json == .bool) .{ .boolean = json.bool } else return error.InvalidValue,
+            .nat => try parseNumber(json, true, allocator),
+            .int => try parseNumber(json, false, allocator),
+            .symbol => blk: {
+                const symbol = try field(json, "$sym");
+                if (symbol != .string or json.object.count() != 1) return error.InvalidValue;
+                break :blk .{ .symbol = try module.intern(symbol.string) };
+            },
+        };
+        if (ty.bounds) |bounds| if (!value.fitsBounds(bounds)) return error.NumericOutOfBounds;
+        return value;
+    }
     if (ir.mapType(module, ref.id)) |map| {
         const keys = ir.mapKeys(module, map.key) orelse return error.InvalidValue;
         if (json != .object) return error.InvalidValue;

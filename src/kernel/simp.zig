@@ -56,6 +56,16 @@ pub const Context = struct {
     pub fn assume(self: *Context, formula: *Formula, value: bool) std.mem.Allocator.Error!void {
         try self.facts.append(self.allocator, .{ .formula = formula, .value = value });
     }
+    pub fn assumeNumericBounds(self: *Context, value: *Term, ty: core.TypeId) std.mem.Allocator.Error!void {
+        const node = self.module.types.items[@backingInt(ty)];
+        const bounds = node.bounds orelse return;
+        const natural = node.builtin == .nat;
+        const lower = try self.allocTerm(if (natural) .{ .nat = @intCast(bounds.lower) } else .{ .int = @intCast(bounds.lower) });
+        const upper = try self.allocTerm(if (natural) .{ .nat = @intCast(bounds.upper) } else .{ .int = @intCast(bounds.upper) });
+        const relation = try self.intern(if (natural) "Nat.<=" else "Int.<=");
+        try self.assume(try self.allocFormula(.{ .atom = try self.makeCall(relation, &.{ lower, value }) }), true);
+        try self.assume(try self.allocFormula(.{ .atom = try self.makeCall(relation, &.{ value, upper }) }), true);
+    }
     pub fn expression(self: *Context, id: core.ExprId) std.mem.Allocator.Error!*Term {
         var stack: std.ArrayList(core.FnId) = .empty;
         defer stack.deinit(self.allocator);

@@ -1,0 +1,21 @@
+machine BoundedQuota
+  field capacity: Nat(0..30)
+  field ttl: Nat(0..7)
+  field window: Nat(2..7)
+  field credit: Int(-3..4)
+  field debt: Int(-8..-2)
+  field singleton: Nat(7..7)
+  init(capacity: Nat(0..30), window: Nat(2..7), credit: Int(-3..4), debt: Int(-8..-2), singleton: Nat(7..7))
+  action set_capacity(raw: Nat)
+  action increase()
+  action tick()
+  action set_offsets(credit: Int(-3..4), debt: Int(-8..-2))
+end
+
+law :capacity_bound do |capacity: Nat(0..30)|
+  capacity <= 30
+end
+
+law :signed_bounds do |debt: Int(-8..-2)|
+  debt >= -8 and debt <= -2
+end

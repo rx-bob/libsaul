@@ -121,9 +121,20 @@ fn sampleValue(module: *const ir.CoreModule, allocator: std.mem.Allocator, rando
         if (index >= scope.args.len) return error.InvalidValue;
         return sampleValue(module, allocator, random, .{ .id = scope.args[index], .parameters = scope.parent }, edges, depth + 1, remaining);
     }
+    if (ty.bounds) |bounds| {
+        return switch (ty.builtin orelse return error.InvalidValue) {
+            .nat => .{ .nat = sampleBounded(u64, random, @intCast(bounds.lower), @intCast(bounds.upper)) },
+            .int => .{ .int = sampleBounded(i64, random, @intCast(bounds.lower), @intCast(bounds.upper)) },
+            else => error.InvalidValue,
+        };
+    }
     if (ty.builtin) |builtin| return switch (builtin) {
-        .nat => .{ .nat = sampleNat(random, edges) },
-        .int => .{ .int = sampleInt(random, edges) },
+        .nat => .{ .nat = if (sampleRangeEdge(module, random, .nat)) |edge|
+            std.math.cast(u64, edge) orelse sampleNat(random, edges)
+        else sampleNat(random, edges) },
+        .int => .{ .int = if (sampleRangeEdge(module, random, .int)) |edge|
+            std.math.cast(i64, edge) orelse sampleInt(random, edges)
+        else sampleInt(random, edges) },
         .bool => .{ .boolean = random.boolean() },
         .symbol => .{ .symbol = @fromBackingInt(@intCast(random.uintLessThan(u32, @intCast(module.interner.count())))) },
     };
@@ -170,6 +181,40 @@ fn sampleValue(module: *const ir.CoreModule, allocator: std.mem.Allocator, rando
         },
         else => error.InvalidValue,
     };
+}
+
+fn sampleBounded(comptime T: type, random: std.Random, lower: T, upper: T) T {
+    if (lower == upper) return lower;
+    return switch (random.uintLessThan(u8, 4)) {
+        0 => lower,
+        1 => upper,
+        else => random.intRangeAtMost(T, lower, upper),
+    };
+}
+
+// A wide input can exercise the declared rejection at one past a stored bound.
+fn sampleRangeEdge(module: *const ir.CoreModule, random: std.Random, base: ir.BuiltinType) ?i128 {
+    var count: usize = 0;
+    for (module.types.items) |node| if (node.builtin == base and node.bounds != null) {
+        count += 1;
+    };
+    if (count == 0 or random.uintLessThan(u8, 4) != 0) return null;
+    var index = random.uintLessThan(usize, count);
+    for (module.types.items) |node| {
+        if (node.builtin != base) continue;
+        const bounds = node.bounds orelse continue;
+        if (index != 0) {
+            index -= 1;
+            continue;
+        }
+        return switch (random.uintLessThan(u8, 4)) {
+            0 => bounds.lower,
+            1 => bounds.lower - 1,
+            2 => bounds.upper,
+            else => bounds.upper + 1,
+        };
+    }
+    return null;
 }
 
 fn sampleNat(random: std.Random, edges: []const Value) u64 {

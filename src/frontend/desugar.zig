@@ -713,8 +713,48 @@ pub const Desugarer = struct {
         };
     }
 
+    fn resolveRange(self: *Desugarer, id: NodeId) anyerror!core.TypeId {
+        const node = self.ast.get(id);
+        const natural = std.mem.eql(u8, node.name, "Nat");
+        const fallback: core.TypeId = @fromBackingInt(if (natural) @as(u32, 1) else 2);
+        const lower_bound = (try self.rangeEndpoint(self.ast.child(id, 0).?, natural)) orelse return fallback;
+        const upper_bound = (try self.rangeEndpoint(self.ast.child(id, 1).?, natural)) orelse return fallback;
+        if (lower_bound > upper_bound) {
+            try self.report(node.span, .type_error, "integer range lower bound exceeds its upper bound");
+            return fallback;
+        }
+        return self.module.addTypeWithSpan(.{
+            .name = self.module.types.items[@backingInt(fallback)].name,
+            .kind = .builtin,
+            .builtin = if (natural) .nat else .int,
+            .bounds = .{ .lower = lower_bound, .upper = upper_bound },
+        }, node.span);
+    }
+
+    fn rangeEndpoint(self: *Desugarer, id: NodeId, natural: bool) anyerror!?i128 {
+        const node = self.ast.get(id);
+        const magnitude = std.fmt.parseInt(i128, node.name, 10) catch {
+            try self.report(node.span, .type_error, "integer bound is outside the supported endpoint domain");
+            return null;
+        };
+        const value = if (node.op.len == 0) magnitude else -magnitude;
+        const valid = if (natural)
+            std.math.cast(u64, value) != null
+        else
+            std.math.cast(i64, value) != null;
+        if (!valid) {
+            try self.report(node.span, .type_error, if (natural)
+                "Nat range endpoint must be between zero and the maximum u64"
+            else
+                "Int range endpoint must fit in i64");
+            return null;
+        }
+        return value;
+    }
+
     fn resolveType(self: *Desugarer, id: NodeId, params: ?*std.StringHashMap(core.TypeId)) anyerror!core.TypeId {
         const node = self.ast.get(id);
+        if (node.kind == .type_range) return self.resolveRange(id);
         if (node.kind == .type_apply) {
             const symbol = try self.module.intern(node.name);
             const decl = findTypeDecl(self.module, symbol) orelse {
@@ -897,6 +937,11 @@ const ExprContext = struct {
         return module.addExpressionWithSpan(literal, node.span);
     }
 
+    fn isInt(self: *ExprContext, optional: ?core.TypeId) bool {
+        const ty = optional orelse return false;
+        return typeName(self.lowerer.module, ty, "Int");
+    }
+
     fn lowerBinaryExpr(self: *ExprContext, id: NodeId, expected: ?core.TypeId) anyerror!core.ExprId {
         const l = self.lowerer;
         const node = l.ast.get(id);
@@ -912,7 +957,7 @@ const ExprContext = struct {
         const left_type = try self.inferType(left_id);
         const right_type = try self.inferType(right_id);
         const int_id: core.TypeId = @fromBackingInt(@intCast(2));
-        const lhs_ty: core.TypeId = if (left_type == int_id or right_type == int_id or expected == int_id)
+        const lhs_ty: core.TypeId = if (self.isInt(left_type) or self.isInt(right_type) or self.isInt(expected))
             int_id
         else
             left_type orelse right_type orelse @fromBackingInt(@intCast(1));
@@ -1098,7 +1143,8 @@ const ExprContext = struct {
         const node = module.types.items[@backingInt(id)];
         const decl_id = node.decl orelse return null;
         for (module.type_decls.items[decl_id].fields) |field| {
-            if (field.name == name and core.mapType(module, field.ty) != null) return field.ty;
+            if (field.name == name and (core.mapType(module, field.ty) != null or
+                module.types.items[@backingInt(field.ty)].bounds != null)) return field.ty;
         }
         return null;
     }
@@ -1215,7 +1261,7 @@ const ExprContext = struct {
                 const right_type = try self.inferType(b);
                 const int_type: core.TypeId = @fromBackingInt(@intCast(2));
                 const expected = expected: {
-                    if (left_type == int_type or right_type == int_type) break :expected int_type;
+                    if (self.isInt(left_type) or self.isInt(right_type)) break :expected int_type;
                     if (left_type) |ty| if (core.mapType(l.module, ty) != null) break :expected ty;
                     if (right_type) |ty| if (core.mapType(l.module, ty) != null) break :expected ty;
                     break :expected null;

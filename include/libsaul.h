@@ -30,14 +30,15 @@ SaulBytes saul_bundle_verify(SaulBundle* bundle);
 /* Describe a single verified machine as UTF-8 JSON. The returned bytes own
  * their contents and may outlive bundle. Errors have {"ok":false,"error":"..."}.
  *
- * A successful document has ok=true, schema_version={major:1,minor:1}, machine
+ * A successful document has ok=true, schema_version={major:1,minor:2}, machine
  * (the declared name), init (ordered members), state_type and action_type
  * (type IDs), and types (the reachable type graph). Reject unsupported major
  * versions and malformed documents. Empty collections are represented by [].
  *
  * A member has name and type (an ID). Type IDs are local to the document.
  * Each type has id and kind with these additional properties:
- *   scalar       name ("Bool", "Nat", "Int", or "Symbol")
+ *   scalar       name ("Bool", "Nat", "Int", or "Symbol"), optional bounds
+ *                with exact inclusive lower and upper integers
  *   record       name, parameters (names), fields (ordered members)
  *   sum          name, parameters (names), constructors (ordered entries with
  *                declared name and arguments, an ordered member array)

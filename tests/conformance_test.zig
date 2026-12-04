@@ -1406,3 +1406,203 @@ test "world effect cannot derive a synchronous reply from an unresolved service 
     try testing.expectEqual(.termination, diagnostic.kind);
     try testing.expect(std.mem.indexOf(u8, diagnostic.message, "ChoiceWorld.query") != null);
 }
+
+const bounded_laws = @embedFile("fixtures/BoundedQuota.laws.saul");
+const bounded_proof = @embedFile("fixtures/BoundedQuota.proof.saul");
+const bounded_max_state = "{\"capacity\":30,\"ttl\":7,\"window\":7,\"credit\":4,\"debt\":-8,\"singleton\":7}";
+const bounded_init = "[30,7,4,-8,7]";
+
+test "bounded destinations require a proof and account for guard scope" {
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", bounded_laws, "PROOF", bounded_proof);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+
+    for ([_][]const u8{
+        "    self.with(capacity: raw)",
+        "    guard raw <= 30, :capacity_out_of_range\n    raw = 31\n    self.with(capacity: raw)",
+        "    guard raw <= 30, :capacity_out_of_range\n    self.with(capacity: raw + 1)",
+    }) |body| {
+        const source = try std.mem.replaceOwned(u8, testing.allocator, bounded_proof,
+            "    guard raw <= 30, :capacity_out_of_range\n    self.with(capacity: raw)", body);
+        defer testing.allocator.free(source);
+        var invalid = try Bundle.compile(testing.allocator, "LAWS", bounded_laws, "PROOF", source);
+        defer invalid.deinit();
+        try expectCompiled(&invalid);
+        try testing.expect(!try saul.verify(&invalid, testing.io));
+        try expectBoundDiagnostic(&invalid, "cannot prove value is within Nat(0..30)");
+    }
+
+    const inverted = try std.mem.replaceOwned(u8, testing.allocator, bounded_laws, "Nat(0..30)", "Nat(30..0)");
+    defer testing.allocator.free(inverted);
+    var invalid = try Bundle.compile(testing.allocator, "LAWS", inverted, "PROOF", bounded_proof);
+    defer invalid.deinit();
+    try testing.expect(!try saul.verify(&invalid, testing.io));
+    try expectBoundDiagnostic(&invalid, "lower bound exceeds its upper bound");
+}
+
+fn expectBoundDiagnostic(bundle: *const Bundle, message: []const u8) !void {
+    for (bundle.diagnostics.slice()) |diagnostic| {
+        if (diagnostic.kind == .type_error and std.mem.indexOf(u8, diagnostic.message, message) != null) return;
+    }
+    return error.MissingExpectedBoundsDiagnostic;
+}
+
+test "bounded metadata and wire checks preserve endpoints and distinguish raw input" {
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", bounded_laws, "PROOF", bounded_proof);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var description: std.Io.Writer.Allocating = .init(allocator);
+    try codec.describeMachineJson(&bundle.module, allocator, "BoundedQuota", &description.writer);
+    const schema = try codec.parse(allocator, description.written());
+    const types = (try codec.field(schema, "types")).array.items;
+    const init = (try codec.field(schema, "init")).array.items;
+    const debt = types[try nat(try codec.field(init[3], "type"))];
+    const bounds = try codec.field(debt, "bounds");
+    try testing.expectEqual(-8, try boundedNumber(try codec.field(bounds, "lower")));
+    try testing.expectEqual(-2, try boundedNumber(try codec.field(bounds, "upper")));
+
+    const Replay = saul.conformance.replay.Session;
+    var replay = try Replay.start(&bundle.module, testing.allocator, "BoundedQuota");
+    defer replay.deinit();
+    try testing.expectError(error.NumericOutOfBounds, replay.begin(.init, "[31,7,4,-8,7]"));
+    try testing.expectError(error.NumericOutOfBounds, replay.begin(.init, "[30,1,4,-8,7]"));
+    try testing.expectError(error.NumericOutOfBounds, replay.begin(.init, "[30,7,-4,-8,7]"));
+    try testing.expectError(error.NumericOutOfBounds, replay.begin(.init, "[30,7,4,-1,7]"));
+    try replay.begin(.init, bounded_init);
+    try expectReplayKind(&replay, .init, "{\"status\":\"accepted\",\"state\":" ++ bounded_max_state ++ "}", "matched");
+    try replay.begin(.action, "{\"name\":\"set_capacity\",\"args\":[30]}");
+    const invalid = try std.mem.replaceOwned(u8, allocator, bounded_max_state, "\"capacity\":30", "\"capacity\":31");
+    var observation: std.Io.Writer.Allocating = .init(allocator);
+    try observation.writer.print("{{\"status\":\"accepted\",\"state\":{s}}}", .{invalid});
+    try testing.expectError(error.NumericOutOfBounds, replay.finish(.action, observation.written()));
+    try expectReplayKind(&replay, .action, "{\"status\":\"accepted\",\"state\":" ++ bounded_max_state ++ "}", "matched");
+    try replay.begin(.action, "{\"name\":\"set_capacity\",\"args\":[31]}");
+    try expectReplayKind(&replay, .action, "{\"status\":\"rejected\",\"reason\":\"capacity_out_of_range\",\"state\":" ++ bounded_max_state ++ "}", "matched");
+}
+
+test "bounded trace sampling favors endpoints and shrinking stays inside lower bounds" {
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", bounded_laws, "PROOF", bounded_proof);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var storage: std.Io.Writer.Allocating = .init(allocator);
+    try generator.generateTraces(&bundle.module, allocator, "BoundedQuota", 42, 48, 0, &storage.writer);
+    const response = try codec.parse(allocator, storage.written());
+    const limits = [_][2]i128{ .{ 0, 30 }, .{ 2, 7 }, .{ -3, 4 }, .{ -8, -2 }, .{ 7, 7 } };
+    var lower: [limits.len]bool = @splat(false);
+    var upper: [limits.len]bool = @splat(false);
+    for ((try codec.field(response, "traces")).array.items) |trace| {
+        const args = (try codec.field(trace, "init_args")).array.items;
+        for (args, limits, 0..) |arg, interval, i| {
+            const value = try boundedNumber(arg);
+            try testing.expect(value >= interval[0] and value <= interval[1]);
+            lower[i] = lower[i] or value == interval[0];
+            upper[i] = upper[i] or value == interval[1];
+        }
+    }
+    for (lower, upper) |low, high| try testing.expect(low and high);
+
+    var shrinker = try ShrinkSession.start(&bundle.module, testing.allocator, "BoundedQuota",
+        "{\"init_args\":" ++ bounded_init ++ ",\"steps\":[]}");
+    defer shrinker.deinit();
+    const minima = [_]i128{ 0, 2, 0, -2 };
+    for (minima, 0..) |minimum, index| {
+        const proposed = try codec.parse(allocator, (try shrinker.next()).?);
+        const args = (try codec.field(proposed, "init_args")).array.items;
+        try testing.expectEqual(minimum, try boundedNumber(args[index]));
+        try testing.expectEqual(7, try boundedNumber(args[4]));
+        try shrinker.report(true);
+    }
+    try testing.expect((try shrinker.next()) == null);
+}
+
+fn boundedNumber(value: std.json.Value) !i128 {
+    return switch (value) {
+        .integer => value.integer,
+        .number_string => try std.fmt.parseInt(i128, value.number_string, 10),
+        else => error.ExpectedInteger,
+    };
+}
+
+test "full-width signed and natural endpoints remain exact during replay and shrinking" {
+    const source =
+        \\machine Extremes
+        \\  field signed: Int(-9223372036854775808..-9223372036854775806)
+        \\  field natural: Nat(18446744073709551614..18446744073709551615)
+        \\  init(signed: Int(-9223372036854775808..-9223372036854775806), natural: Nat(18446744073709551614..18446744073709551615))
+        \\  action noop()
+        \\end
+    ;
+    const model =
+        \\require "LAWS"
+        \\implement Extremes
+        \\  def init(signed: Int(-9223372036854775808..-9223372036854775806), natural: Nat(18446744073709551614..18446744073709551615)) : StepResult(Extremes)
+        \\    StepResult.accepted(Extremes.new(signed: signed, natural: natural))
+        \\  end
+        \\  on noop() do
+        \\    self
+        \\  end
+        \\end
+    ;
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", source, "PROOF", model);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    var replay = try saul.conformance.replay.Session.start(&bundle.module, testing.allocator, "Extremes");
+    defer replay.deinit();
+    try testing.expectError(error.NumericOutOfBounds, replay.begin(.init, "[-9223372036854775809,18446744073709551615]"));
+    try testing.expectError(error.NumericOutOfBounds, replay.begin(.init, "[-9223372036854775808,18446744073709551616]"));
+    try replay.begin(.init, "[-9223372036854775808,18446744073709551615]");
+    try expectReplayKind(&replay, .init,
+        "{\"status\":\"accepted\",\"state\":{\"signed\":-9223372036854775808,\"natural\":18446744073709551615}}", "matched");
+    var shrinker = try ShrinkSession.start(&bundle.module, testing.allocator, "Extremes",
+        "{\"init_args\":[-9223372036854775808,18446744073709551615],\"steps\":[]}");
+    defer shrinker.deinit();
+    const first = (try shrinker.next()).?;
+    try testing.expect(std.mem.indexOf(u8, first, "[-9223372036854775806,18446744073709551615]") != null);
+    try shrinker.report(true);
+    const second = (try shrinker.next()).?;
+    try testing.expect(std.mem.indexOf(u8, second, "[-9223372036854775806,18446744073709551614]") != null);
+    try shrinker.report(true);
+    try testing.expect((try shrinker.next()) == null);
+}
+
+test "coverage witnesses enumerate bounded initialization and action endpoints" {
+    const source =
+        \\machine BoundedCover
+        \\  field value: Nat(5..9)
+        \\  init(value: Nat(5..9))
+        \\  action probe(offset: Int(-8..-2))
+        \\  law :boundary_hit do |service: BoundedCover, offset: Int(-8..-2)|
+        \\    implies service.value == 9 and offset == -2, service.probe(offset).accepted?
+        \\  end
+        \\end
+        \\implement BoundedCover
+        \\  def init(value: Nat(5..9)) : StepResult(BoundedCover)
+        \\    StepResult.accepted(BoundedCover.new(value: value))
+        \\  end
+        \\  on probe(offset: Int(-8..-2)) do
+        \\    self
+        \\  end
+        \\end
+        \\proof :boundary_hit do |service, offset|
+        \\  qed
+        \\end
+    ;
+    var bundle = try Bundle.compileSingle(testing.allocator, "bounded-witness.saul", source);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    var run = try saul.conformance.coverage.Run.init(&bundle.module, testing.allocator, "BoundedCover");
+    defer run.deinit();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    try saul.conformance.witness.writeSearch(&run, bundle.sources, testing.allocator, &.{"boundary_hit"},
+        .{ .depth = 1, .states = 8, .inputs = 2 }, &output.writer);
+    try expectContains(output.written(), "\"status\":\"found\"");
+    try expectContains(output.written(), "\"init_args\":[9]");
+    try expectContains(output.written(), "\"args\":[-2]");
+}

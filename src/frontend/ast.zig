@@ -31,6 +31,7 @@ pub const Kind = enum {
     expr_stmt,
     type_name,
     type_apply,
+    type_range,
     identifier,
     integer,
     boolean,

@@ -18,6 +18,7 @@ pub const ShrinkSession = struct {
     numeric_phase: enum { zero, boundary, bisect } = .zero,
     low: u64 = 0,
     candidate_magnitude: u64 = 0,
+    numeric_floor: u64 = 0,
 
     pub fn start(module: *ir.CoreModule, allocator: std.mem.Allocator, name: []const u8, trace_json: []const u8) codec.Error!ShrinkSession {
         const machine = try codec.machine(module, name);
@@ -69,37 +70,39 @@ pub const ShrinkSession = struct {
             return try self.propose(allocator, trace.init_args, reduced);
         }
         while (self.phase == .numeric) {
-            const target = numericAt(&trace, self.numeric_index) orelse {
+            const target = numericAt(self.module, self.machine, &trace, self.numeric_index) orelse {
                 self.phase = .done;
                 break;
             };
-            const magnitude = magnitudeOf(target.*);
-            if (magnitude == 0) {
+            const magnitude = magnitudeOf(target.value.*);
+            self.numeric_floor = target.floor();
+            const low = @max(self.low, self.numeric_floor);
+            if (magnitude <= self.numeric_floor) {
                 self.advanceNumber();
                 continue;
             }
             switch (self.numeric_phase) {
-                .zero => self.candidate_magnitude = 0,
+                .zero => self.candidate_magnitude = self.numeric_floor,
                 .boundary => {
                     const value = try self.boundary(allocator, trace) orelse {
                         self.numeric_phase = .bisect;
                         continue;
                     };
-                    if (value <= self.low or value >= magnitude) {
+                    if (value <= low or value >= magnitude) {
                         self.numeric_phase = .bisect;
                         continue;
                     }
                     self.candidate_magnitude = value;
                 },
                 .bisect => {
-                    if (self.low >= magnitude - 1) {
+                    if (low >= magnitude - 1) {
                         self.advanceNumber();
                         continue;
                     }
-                    self.candidate_magnitude = self.low + (magnitude - self.low) / 2;
+                    self.candidate_magnitude = low + (magnitude - low) / 2;
                 },
             }
-            target.* = withMagnitude(target.*, self.candidate_magnitude);
+            target.value.* = withMagnitude(target.value.*, self.candidate_magnitude);
             return try self.propose(allocator, trace.init_args, trace.actions);
         }
         return null;
@@ -122,7 +125,7 @@ pub const ShrinkSession = struct {
                 }
             },
             .numeric => {
-                if (still_failing and self.candidate_magnitude == 0) {
+                if (still_failing and self.candidate_magnitude == self.numeric_floor) {
                     self.advanceNumber();
                 } else {
                     if (!still_failing and self.numeric_phase != .boundary) {
@@ -228,24 +231,80 @@ fn load(module: *ir.CoreModule, allocator: std.mem.Allocator, info: ir.MachineMe
     return .{ .init_args = @constCast(args), .actions = actions };
 }
 
-fn numericAt(trace: *Input, index: usize) ?*Value {
+const NumericTarget = struct {
+    value: *Value,
+    bounds: ?ir.Bounds,
+
+    fn floor(self: NumericTarget) u64 {
+        const bounds = self.bounds orelse return 0;
+        if (bounds.lower > 0) return @intCast(bounds.lower);
+        if (bounds.upper < 0) return @intCast(-bounds.upper);
+        return 0;
+    }
+};
+
+fn numericAt(module: *const ir.CoreModule, machine: ir.MachineMetadata, trace: *Input, index: usize) ?NumericTarget {
     var remaining = index;
-    for (trace.init_args) |*arg| if (numericIn(arg, &remaining)) |value| return value;
-    for (trace.actions) |*action| if (numericIn(action, &remaining)) |value| return value;
+    const init = module.signatures.items[@backingInt(machine.init_fn)];
+    for (trace.init_args, init.params) |*arg, param| {
+        if (numericIn(module, arg, .{ .id = param.ty }, &remaining)) |value| return value;
+    }
+    const action_type = module.types.items[@backingInt(machine.action_type)];
+    const actions = module.type_decls.items[action_type.decl.?].constructors;
+    for (trace.actions) |*action| {
+        const ty = ty: {
+            for (actions) |candidate| if (candidate.name == action.variant.name) break :ty machine.action_type;
+            const environment = codec.world(module, machine) orelse continue;
+            break :ty environment.action_type;
+        };
+        if (numericIn(module, action, .{ .id = ty }, &remaining)) |value| return value;
+    }
     return null;
 }
 
-fn numericIn(value: *Value, remaining: *usize) ?*Value {
+fn numericIn(module: *const ir.CoreModule, value: *Value, ref: codec.TypeReference, remaining: *usize) ?NumericTarget {
+    const node = module.types.items[@backingInt(ref.id)];
+    if (node.kind == .parameter) {
+        const scope = ref.parameters orelse return null;
+        const index = node.param_index orelse return null;
+        if (index >= scope.args.len) return null;
+        return numericIn(module, value, .{ .id = scope.args[index], .parameters = scope.parent }, remaining);
+    }
     switch (value.*) {
         .nat, .int => {
-            if (remaining.* == 0) return value;
+            if (remaining.* == 0) return .{ .value = value, .bounds = node.bounds };
             remaining.* -= 1;
         },
-        .record => |fields| for (@constCast(fields)) |*field| {
-            if (numericIn(&field.value, remaining)) |target| return target;
+        .record => |fields| {
+            if (ir.mapType(module, ref.id)) |map| {
+                for (@constCast(fields)) |*field| {
+                    const inner: codec.TypeReference = .{ .id = map.value, .parameters = ref.parameters };
+                    if (numericIn(module, &field.value, inner, remaining)) |target| return target;
+                }
+                return null;
+            }
+            const declaration = module.type_decls.items[node.decl orelse return null];
+            const scope: codec.Parameters = .{ .args = node.type_args, .parent = ref.parameters };
+            const parameters = if (node.kind == .application) &scope else ref.parameters;
+            for (@constCast(fields), declaration.fields) |*field, definition| {
+                if (numericIn(module, &field.value, .{ .id = definition.ty, .parameters = parameters }, remaining)) |target| return target;
+            }
         },
-        .variant => |variant| for (@constCast(variant.args)) |*argument| {
-            if (numericIn(argument, remaining)) |target| return target;
+        .variant => |variant| {
+            const declaration = module.type_decls.items[node.decl orelse return null];
+            const scope: codec.Parameters = .{ .args = node.type_args, .parent = ref.parameters };
+            const parameters = if (node.kind == .application) &scope else ref.parameters;
+            for (declaration.constructors) |ctor| {
+                if (ctor.name != variant.name) continue;
+                const arguments = @constCast(variant.args);
+                for (arguments[0..ctor.fields.len], ctor.fields) |*argument, definition| {
+                    if (numericIn(module, argument, .{ .id = definition.ty, .parameters = parameters }, remaining)) |target| return target;
+                }
+                if (arguments.len > ctor.fields.len and node.type_args.len == 1) {
+                    return numericIn(module, &arguments[ctor.fields.len], .{ .id = node.type_args[0], .parameters = ref.parameters }, remaining);
+                }
+                break;
+            }
         },
         else => {},
     }
@@ -263,7 +322,7 @@ fn magnitudeOf(value: Value) u64 {
 fn withMagnitude(value: Value, magnitude: u64) Value {
     return switch (value) {
         .nat => .{ .nat = magnitude },
-        .int => |n| .{ .int = if (n < 0) -@as(i64, @intCast(magnitude)) else @intCast(magnitude) },
+        .int => |n| .{ .int = @intCast(if (n < 0) -@as(i128, magnitude) else @as(i128, magnitude)) },
         else => unreachable,
     };
 }

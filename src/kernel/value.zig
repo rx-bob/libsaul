@@ -41,6 +41,16 @@ pub const Value = union(enum) {
         };
     }
 
+    pub fn fitsBounds(self: Value, bounds: ir.Bounds) bool {
+        const value: i128 = switch (self) {
+            .nat => |number| number,
+            .int => |number| number,
+            .big_nat, .big_int => |number| number.toInt(i128) catch return false,
+            else => return false,
+        };
+        return bounds.contains(value);
+    }
+
     pub fn field(self: Value, name: ir.SymId) ?Value {
         if (self != .record) return null;
         for (self.record) |entry| if (entry.name == name) return entry.value;

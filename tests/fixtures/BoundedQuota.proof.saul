@@ -1,0 +1,35 @@
+require "LAWS"
+
+implement BoundedQuota
+  def init(capacity: Nat(0..30), window: Nat(2..7), credit: Int(-3..4), debt: Int(-8..-2), singleton: Nat(7..7)) : StepResult(BoundedQuota)
+    StepResult.accepted(BoundedQuota.new(capacity: capacity, ttl: window, window: window, credit: credit, debt: debt, singleton: singleton))
+  end
+
+  on set_capacity(raw: Nat) do
+    guard raw <= 30, :capacity_out_of_range
+    self.with(capacity: raw)
+  end
+
+  on increase() do
+    guard self.capacity < 30, :capacity_out_of_range
+    next = self.capacity + 1
+    self.with(capacity: next)
+  end
+
+  on tick() do
+    guard self.ttl > 0, :expired
+    self.with(ttl: self.ttl - 1)
+  end
+
+  on set_offsets(credit: Int(-3..4), debt: Int(-8..-2)) do
+    self.with(credit: credit, debt: debt)
+  end
+end
+
+proof :capacity_bound do |capacity|
+  qed
+end
+
+proof :signed_bounds do |debt|
+  qed
+end
