@@ -316,6 +316,13 @@ export fn saul_replay_call_effect(playback_ptr: ?*SaulReplay, effect_json: SaulB
     return SaulBytes.from(playback.session.callEffect(input) catch |err| return diagnostic(err));
 }
 
+export fn saul_replay_next_action(playback_ptr: ?*SaulReplay, seed: u64) callconv(.c) SaulBytes {
+    const playback = playback_ptr orelse return diagnostic(error.InvalidReplay);
+    playback.owner.acquire();
+    defer playback.owner.lock.unlock();
+    return SaulBytes.from(playback.session.nextAction(seed) catch |err| return diagnostic(err));
+}
+
 fn replayBegin(playback_ptr: ?*SaulReplay, operation: replay.Operation, bytes: SaulBytes) SaulBytes {
     const playback = playback_ptr orelse return diagnostic(error.InvalidReplay);
     const input = bytes.slice() orelse return diagnostic(error.InvalidBytes);

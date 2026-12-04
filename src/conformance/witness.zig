@@ -110,43 +110,58 @@ pub fn writeSearch(run: *const coverage.Run, sources: []const @import("../fronte
                 const temporary = edge_memory.allocator();
                 const value: Value = .{ .variant = .{ .name = action.constructor.name, .args = try action.arguments.at(temporary, round) } };
                 const edge: Edge = .{ .action = value, .environment = action.environment };
-                var evaluator = eval.Evaluator.init(module, temporary);
-                var expected_effects: std.ArrayList(eval.ExpectedEffect) = .empty;
-                if (!edge.environment) evaluator.expected_effects = &expected_effects;
                 const pre_state = if (edge.environment) node.world.? else node.state;
                 const action_machine = if (edge.environment) world_info.? else machine;
-                const outcome = try codec.outcome(module, try evaluator.call(action_machine.step_fn, &.{ pre_state, value }));
-                if (!edge.environment) {
-                    for (goals) |*goal| {
-                        const target = goal.target orelse continue;
-                        if (goal.reached != null or goal.unavailable or target.unsupported != null) continue;
-                        if (target.observe(module, temporary, node.state, value) catch |err| switch (err) {
-                            error.OutOfMemory => return error.OutOfMemory,
-                            else => unavailable: {
-                                goal.unavailable = true;
+                var decisions: []const usize = &.{};
+                var fuel = eval.Evaluator.default_fuel;
+                var first = true;
+                while (true) {
+                    var candidate_memory: Arena = .init(allocator);
+                    defer candidate_memory.deinit();
+                    const candidate_allocator = candidate_memory.allocator();
+                    var evaluator = eval.Evaluator.init(module, candidate_allocator);
+                    evaluator.fuel = fuel;
+                    var expected_effects: std.ArrayList(eval.ExpectedEffect) = .empty;
+                    var choices: std.ArrayList(eval.Choice) = .empty;
+                    if (!edge.environment) evaluator.expected_effects = &expected_effects;
+                    if (action_machine.has_choice) evaluator.choices = &choices;
+                    evaluator.decisions = decisions;
+                    const outcome = try codec.outcome(module, try evaluator.call(action_machine.step_fn, &.{ pre_state, value }));
+                    if (first and !edge.environment) {
+                        for (goals) |*goal| {
+                            const target = goal.target orelse continue;
+                            if (goal.reached != null or goal.unavailable or target.unsupported != null) continue;
+                            if (target.observe(module, temporary, node.state, value) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => unavailable: {
+                                    goal.unavailable = true;
+                                    remaining -= 1;
+                                    break :unavailable false;
+                                },
+                            }) {
+                                goal.reached = try reconstruct(&memory, nodes.items, index, edge);
                                 remaining -= 1;
-                                break :unavailable false;
-                            },
-                        }) {
-                            goal.reached = try reconstruct(&memory, nodes.items, index, edge);
-                            remaining -= 1;
+                            }
                         }
                     }
-                }
-                if (remaining == 0 or node.depth + 1 >= limits.depth) continue;
+                    if (remaining == 0 or node.depth + 1 >= limits.depth or nodes.items.len == limits.states) break;
 
-                const successor = outcome.successor() orelse pre_state;
-                const forecast = if (edge.environment) successor else if (node.world) |world|
-                    try applyExpectedEffects(module, &evaluator, machine.name, world, expected_effects.items)
-                else
-                    null;
-                try enqueue(module, &memory, temporary, &nodes, &seen, .{
-                    .state = if (edge.environment) node.state else successor,
-                    .world = forecast,
-                    .depth = node.depth + 1,
-                    .parent = index,
-                    .edge = edge,
-                }, limits.states);
+                    const successor = outcome.successor() orelse pre_state;
+                    const forecast = if (edge.environment) successor else if (node.world) |world|
+                        try applyExpectedEffects(module, &evaluator, machine.name, world, expected_effects.items)
+                    else
+                        null;
+                    try enqueue(module, &memory, candidate_allocator, &nodes, &seen, .{
+                        .state = if (edge.environment) node.state else successor,
+                        .world = forecast,
+                        .depth = node.depth + 1,
+                        .parent = index,
+                        .edge = edge,
+                    }, limits.states);
+                    decisions = try eval.nextDecisions(temporary, choices.items) orelse break;
+                    fuel = evaluator.fuel;
+                    first = false;
+                }
             }
             if (attempts == start) break;
         }

@@ -127,6 +127,14 @@ SaulBytes saul_replay_apply_environment(SaulReplay* replay, SaulBytes action_jso
 
  */
 SaulBytes saul_replay_call_effect(SaulReplay* replay, SaulBytes effect_json);
+/* Samples from the current matched replay state between actions. The reply
+ * contains ok, action, and environment, or a null action if no actions exist.
+ * A generated batch marked incremental contains initialization plans only.
+ * A finite choice verdict includes choice_paths, an array of compatible
+ * sequences of source spans. On divergence these are the paths most compatible
+ * with the observed calls and outcome; rejected_candidates retains all paths.
+ */
+SaulBytes saul_replay_next_action(SaulReplay* replay, uint64_t seed);
 void saul_replay_free(SaulReplay* replay);
 
 /* A coverage run owns counts for one named, verified machine. Start returns
@@ -141,9 +149,10 @@ void saul_replay_free(SaulReplay* replay);
  *
  * A report has ok, machine, snapshots, actions, branches, and fields. Actions
  * include their declared name, span and count. Branch entries include action,
- * declaration, span, kind (guard, conditional, match_arm), outcome and count.
+ * declaration, span, kind (guard, conditional, match_arm, choice), outcome and count.
  * Guard/conditional outcomes are 0=false and 1=true. Match outcomes are
- * zero-based arm indices. Spans contain a source name and start/end byte
+ * zero-based arm indices. Choice outcomes are zero-based alternative indices.
+ * Spans contain a source name and start/end byte
  * offsets. Each field includes its name, first observed value (or null) and
  * a varied flag. Release reports with saul_bytes_free.
  */

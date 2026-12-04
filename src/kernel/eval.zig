@@ -19,7 +19,7 @@ pub const Binding = struct { name: ir.SymId, value: Value };
 pub const Branch = struct {
     declaration: ir.FnId,
     span: @import("../ir/span.zig").Span,
-    kind: enum { guard, conditional, match_arm },
+    kind: enum { guard, conditional, match_arm, choice },
     // Guard and conditional outcomes use false=0 and true=1.
     outcome: usize,
 };
@@ -35,10 +35,30 @@ pub const ExpectedEffect = struct {
     mode: ir.EffectMode,
 };
 
+// A lexicographic prefix omits later choices; their first alternatives are
+// selected on the next evaluation. Conditional branches can have different
+// numbers of reachable choice sites.
+pub fn nextDecisions(allocator: std.mem.Allocator, path: []const Choice) std.mem.Allocator.Error!?[]const usize {
+    var len = path.len;
+    while (len != 0) {
+        const last = path[len - 1];
+        if (last.selected + 1 < last.alternatives.len) {
+            const prefix = try allocator.alloc(usize, len);
+            for (path[0..len], prefix) |choice, *selected| selected.* = choice.selected;
+            prefix[len - 1] += 1;
+            return prefix;
+        }
+        len -= 1;
+    }
+    return null;
+}
+
 pub const Evaluator = struct {
+    pub const default_fuel: usize = 1_000_000;
+
     module: *const ir.CoreModule,
     allocator: std.mem.Allocator,
-    fuel: usize = 1_000_000,
+    fuel: usize = default_fuel,
     depth: usize = 0,
     branches: ?*std.ArrayList(Branch) = null,
     declaration: ?ir.FnId = null,
@@ -193,7 +213,9 @@ pub const Evaluator = struct {
                     try choices.append(self.allocator, .{ .selected = selected, .alternatives = alternatives });
                     break :select selected;
                 } else 0;
-                break :blk self.expression(alternatives[selected], scope);
+                const alternative = alternatives[selected];
+                try self.recordBranch(self.module.expression_spans.items[@backingInt(alternative)], .choice, selected);
+                break :blk self.expression(alternative, scope);
             },
             .match_expr => |node| blk: {
                 const subject = try self.expression(node.value, scope);

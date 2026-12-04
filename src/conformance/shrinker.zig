@@ -25,16 +25,15 @@ pub const ShrinkSession = struct {
         errdefer scratch.deinit();
         const scratch_allocator = scratch.allocator();
         const trace = try load(module, scratch_allocator, machine, trace_json);
-        const verified = try generator.simulate(module, scratch_allocator, machine, trace.init_args, trace.actions);
-        const best_json = try codec.encodeTrace(allocator, module, verified);
+        const initial = try encodeCandidate(module, allocator, scratch_allocator, machine, trace.init_args, trace.actions);
         _ = scratch.reset(.retain_capacity);
         return .{
             .allocator = allocator,
             .scratch = scratch,
             .module = module,
             .machine = machine,
-            .smallest = best_json,
-            .deletion_size = verified.steps.len,
+            .smallest = initial.json,
+            .deletion_size = initial.steps,
         };
     }
 
@@ -143,10 +142,9 @@ pub const ShrinkSession = struct {
     }
 
     fn propose(self: *ShrinkSession, allocator: std.mem.Allocator, init_args: []const Value, actions: []const Value) codec.Error![]const u8 {
-        const trace = try generator.simulate(self.module, allocator, self.machine, init_args, actions);
-        const output = try codec.encodeTrace(allocator, self.module, trace);
-        self.pending = output;
-        return output;
+        const proposal = try encodeCandidate(self.module, allocator, allocator, self.machine, init_args, actions);
+        self.pending = proposal.json;
+        return proposal.json;
     }
 
     fn boundary(self: *ShrinkSession, allocator: std.mem.Allocator, trace: Input) codec.Error!?u64 {
@@ -163,6 +161,50 @@ pub const ShrinkSession = struct {
         return null;
     }
 };
+
+const Encoded = struct { json: []u8, steps: usize };
+
+fn encodeCandidate(
+    module: *const ir.CoreModule,
+    allocator: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    machine: ir.MachineMetadata,
+    init_args: []const Value,
+    actions: []const Value,
+) codec.Error!Encoded {
+    if (!machine.has_choice) {
+        const simulated = try generator.simulate(module, scratch, machine, init_args, actions);
+        return .{ .json = try codec.encodeTrace(allocator, module, simulated), .steps = simulated.steps.len };
+    }
+    const environment = if (codec.world(module, machine)) |world| try codec.actionConstructors(module, world) else &.{};
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    errdefer output.deinit();
+    var json: std.json.Stringify = .{ .writer = &output.writer };
+    try json.beginObject();
+    try json.objectField("incremental");
+    try json.write(true);
+    try json.objectField("init_args");
+    try json.beginArray();
+    for (init_args) |arg| try codec.writeValue(&json, module, scratch, arg);
+    try json.endArray();
+    try json.objectField("steps");
+    try json.beginArray();
+    for (actions) |action| {
+        try json.beginObject();
+        try json.objectField("action");
+        try codec.writeAction(&json, module, scratch, action);
+        for (environment) |candidate| {
+            if (candidate.name != action.variant.name) continue;
+            try json.objectField("environment");
+            try json.write(true);
+            break;
+        }
+        try json.endObject();
+    }
+    try json.endArray();
+    try json.endObject();
+    return .{ .json = try output.toOwnedSlice(), .steps = actions.len };
+}
 
 const Input = struct {
     init_args: []Value,

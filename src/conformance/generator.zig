@@ -16,11 +16,15 @@ pub fn generateTraces(module: *const ir.CoreModule, allocator: std.mem.Allocator
     try json.write(name);
     try json.objectField("seed");
     try json.write(seed);
+    if (info.has_choice) {
+        try json.objectField("incremental");
+        try json.write(true);
+    }
     try json.objectField("traces");
     try json.beginArray();
     for (0..count) |index| {
         _ = scratch.reset(.retain_capacity);
-        const trace = try generateTrace(module, scratch.allocator(), info, random.random(), max_steps, index % 8 != 0);
+        const trace = try generateTrace(module, scratch.allocator(), info, random.random(), if (info.has_choice) 0 else max_steps, index % 8 != 0);
         try codec.writeTrace(&json, module, scratch.allocator(), trace);
     }
     try json.endArray();
@@ -45,25 +49,16 @@ pub fn generateTrace(module: *const ir.CoreModule, allocator: std.mem.Allocator,
 
     const world_info = codec.world(module, info);
     var world_state = if (world_info) |world| try codec.initWorld(module, &evaluator, world) else null;
-    const actions = try codec.actionConstructors(module, info);
-    const environment_actions = if (world_info) |world| try codec.actionConstructors(module, world) else &.{};
-    const action_count = actions.len + environment_actions.len;
-    if (action_count == 0) return .{ .init_args = init_args, .init_result = result, .steps = &.{} };
     const steps = try allocator.alloc(codec.Step, max_steps);
     var state = result.accepted;
     var boundaries: std.ArrayList(Value) = .empty;
-    for (steps) |*step| {
-        boundaries.clearRetainingCapacity();
-        const index = random.uintLessThan(usize, action_count);
-        const environment = index >= actions.len;
+    for (steps, 0..) |*step, index| {
+        const input = try nextInput(module, allocator, info, state, world_state, random, &boundaries) orelse {
+            return .{ .init_args = init_args, .init_result = result, .steps = steps[0..index] };
+        };
+        const environment = input.environment;
         const pre_state = if (environment) world_state.? else state;
-        try collectNumeric(allocator, pre_state, &boundaries);
-        const action = if (environment) environment_actions[index - actions.len] else actions[index];
-        const args = try allocator.alloc(Value, action.fields.len);
-        for (action.fields, args) |entry, *arg| {
-            arg.* = try sample(module, allocator, random, .{ .id = entry.ty }, boundaries.items, 0);
-        }
-        const value: Value = .{ .variant = .{ .name = action.name, .args = args } };
+        const value = input.action;
         const function = if (environment) world_info.?.step_fn else info.step_fn;
         const expected = try codec.outcome(module, try evaluator.call(function, &.{ pre_state, value }));
         step.* = .{ .action = value, .expected = expected, .environment = environment };
@@ -72,6 +67,34 @@ pub fn generateTrace(module: *const ir.CoreModule, allocator: std.mem.Allocator,
         }
     }
     return .{ .init_args = init_args, .init_result = result, .steps = steps };
+}
+
+pub const ActionInput = struct { action: Value, environment: bool };
+
+pub fn nextInput(
+    module: *const ir.CoreModule,
+    allocator: std.mem.Allocator,
+    info: ir.MachineMetadata,
+    state: Value,
+    world_state: ?Value,
+    random: std.Random,
+    boundaries: *std.ArrayList(Value),
+) codec.Error!?ActionInput {
+    const actions = try codec.actionConstructors(module, info);
+    const environment_actions = if (codec.world(module, info)) |world| try codec.actionConstructors(module, world) else &.{};
+    const count = actions.len + environment_actions.len;
+    if (count == 0) return null;
+    const index = random.uintLessThan(usize, count);
+    const environment = index >= actions.len;
+    const pre_state = if (environment) world_state orelse return error.InvalidValue else state;
+    boundaries.clearRetainingCapacity();
+    try collectNumeric(allocator, pre_state, boundaries);
+    const action = if (environment) environment_actions[index - actions.len] else actions[index];
+    const args = try allocator.alloc(Value, action.fields.len);
+    for (action.fields, args) |entry, *arg| {
+        arg.* = try sample(module, allocator, random, .{ .id = entry.ty }, boundaries.items, 0);
+    }
+    return .{ .action = .{ .variant = .{ .name = action.name, .args = args } }, .environment = environment };
 }
 
 pub fn collectNumeric(allocator: std.mem.Allocator, value: Value, out: *std.ArrayList(Value)) std.mem.Allocator.Error!void {

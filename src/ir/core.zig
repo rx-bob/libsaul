@@ -109,6 +109,7 @@ pub const MachineMetadata = struct {
     step_fn: FnId,
     /// Set on the internal machine that owns a service machine's world.
     world_owner: ?SymId = null,
+    has_choice: bool = false,
 };
 
 /// Effect functions accept the current world followed by their declared

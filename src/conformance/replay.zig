@@ -5,6 +5,7 @@ const runtime = @import("../kernel/value.zig");
 const codec = @import("json_codec.zig");
 const coverage = @import("coverage.zig");
 const effects = @import("effects.zig");
+const generator = @import("generator.zig");
 
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
@@ -65,6 +66,34 @@ pub const Session = struct {
         if (self.pending) |*pending| pending.memory.deinit();
         self.state_memory.deinit();
         self.world_memory.deinit();
+    }
+
+    pub fn nextAction(self: *const Session, seed: u64) Error![]u8 {
+        if (self.terminated) return error.ReplayTerminated;
+        const state = self.state orelse return error.InvalidReplayOrder;
+        if (self.pending != null) return error.InvalidReplayOrder;
+        var arena = Arena.init(self.allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var random = std.Random.Xoroshiro128.init(seed);
+        var boundaries: std.ArrayList(Value) = .empty;
+        const input = try generator.nextInput(self.module, scratch, self.machine, state, self.world_state, random.random(), &boundaries);
+        var output: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer output.deinit();
+        var json: std.json.Stringify = .{ .writer = &output.writer };
+        try json.beginObject();
+        try json.objectField("ok");
+        try json.write(true);
+        try json.objectField("action");
+        if (input) |step| {
+            try codec.writeAction(&json, self.module, self.allocator, step.action);
+            try json.objectField("environment");
+            try json.write(step.environment);
+        } else {
+            try json.write(null);
+        }
+        try json.endObject();
+        return output.toOwnedSlice();
     }
 
     pub fn readWorld(self: *const Session, name: []const u8) Error![]u8 {
@@ -273,12 +302,21 @@ pub const Session = struct {
         defer alternate_memory.deinit();
         var alternate_selected = false;
 
-        if (verdict.kind != .matched and verdict.kind != .host_crash and pending.choices.len != 0) {
+        if (verdict.kind != .host_crash and pending.choices.len != 0) {
             var choices = pending.choices;
             var fuel = pending.fuel;
             var rejected: std.ArrayList(RejectedCandidate) = .empty;
-            try rejected.append(scratch, try candidateEvidence(scratch, choices, verdict));
-            while (try nextDecisions(scratch, choices)) |decisions| {
+            var matched_paths: std.ArrayList([]const ir.ExprId) = .empty;
+            var plausible_paths: std.ArrayList([]const ir.ExprId) = .empty;
+            var rank = verdict.evidenceRank();
+            const first = try choicePath(scratch, choices);
+            if (verdict.kind == .matched) {
+                try matched_paths.append(scratch, first);
+            } else {
+                try rejected.append(scratch, candidateEvidence(first, verdict));
+                try plausible_paths.append(scratch, first);
+            }
+            while (try eval.nextDecisions(scratch, choices)) |decisions| {
                 var history: std.ArrayList(eval.Choice) = .empty;
                 var journal: std.ArrayList(eval.Branch) = .empty;
                 var expected_effects: std.ArrayList(eval.ExpectedEffect) = .empty;
@@ -293,6 +331,8 @@ pub const Session = struct {
                     &.{ self.state.?, pending.action_value.? },
                 ));
                 fuel = evaluator.fuel;
+                choices = history.items;
+                const path = try choicePath(scratch, choices);
 
                 var alternate: Verdict = .{ .action = name };
                 try alternate.compare(self.module, scratch, candidate, observation, self.state);
@@ -300,18 +340,37 @@ pub const Session = struct {
                     try alternate.compareEffects(self.module, scratch, expected_effects.items, pending.effects.items);
                 }
                 if (alternate.kind == .matched) {
-                    successor = if (candidate.successor()) |state| try state.clone(&alternate_memory) else null;
-                    verdict = alternate;
-                    branches = journal.items;
-                    alternate_selected = true;
-                    break;
+                    if (matched_paths.items.len == 0) {
+                        successor = if (candidate.successor()) |state| try state.clone(&alternate_memory) else null;
+                        verdict = alternate;
+                        branches = journal.items;
+                        alternate_selected = true;
+                    } else {
+                        // An observation contains the complete service record.
+                        // All compatible outcomes therefore have the same
+                        // effective successor, including unchanged rejection.
+                        // Keep the possible paths and credit their common hits.
+                        branches = try intersectBranches(scratch, branches, journal.items);
+                    }
+                    try matched_paths.append(scratch, path);
+                } else {
+                    try rejected.append(scratch, candidateEvidence(path, alternate));
+                    if (matched_paths.items.len == 0 and alternate.evidenceRank() >= rank) {
+                        if (alternate.evidenceRank() > rank) {
+                            rank = alternate.evidenceRank();
+                            plausible_paths.clearRetainingCapacity();
+                            verdict = alternate;
+                        }
+                        try plausible_paths.append(scratch, path);
+                    }
                 }
-                choices = history.items;
-                try rejected.append(scratch, try candidateEvidence(scratch, choices, alternate));
             }
-            if (!alternate_selected) {
+            if (matched_paths.items.len == 0) {
                 verdict.rejected_candidates = rejected.items;
+                verdict.choice_paths = plausible_paths.items;
                 branches = &.{};
+            } else {
+                verdict.choice_paths = matched_paths.items;
             }
         }
         verdict.effects = pending.effects.items;
@@ -362,34 +421,36 @@ pub const Session = struct {
 };
 
 const PathPart = union(enum) { field: []const u8, index: usize };
-// A lexicographic prefix omits later choices; their first alternatives are
-// selected on the next evaluation. Conditional branches can have different
-// numbers of reachable choice sites.
-fn nextDecisions(allocator: Allocator, path: []const eval.Choice) Error!?[]const usize {
-    var len = path.len;
-    while (len != 0) {
-        const last = path[len - 1];
-        if (last.selected + 1 < last.alternatives.len) {
-            const prefix = try allocator.alloc(usize, len);
-            for (path[0..len], prefix) |choice, *selected| selected.* = choice.selected;
-            prefix[len - 1] += 1;
-            return prefix;
-        }
-        len -= 1;
-    }
-    return null;
-}
-
 const RejectedCandidate = struct {
     alternatives: []const ir.ExprId,
     kind: []const u8,
     path: []const PathPart,
 };
 
-fn candidateEvidence(allocator: Allocator, path: []const eval.Choice, verdict: Verdict) Error!RejectedCandidate {
+fn choicePath(allocator: Allocator, path: []const eval.Choice) Error![]const ir.ExprId {
     const alternatives = try allocator.alloc(ir.ExprId, path.len);
     for (path, alternatives) |choice, *alternative| alternative.* = choice.alternatives[choice.selected];
+    return alternatives;
+}
+
+fn candidateEvidence(alternatives: []const ir.ExprId, verdict: Verdict) RejectedCandidate {
     return .{ .alternatives = alternatives, .kind = @tagName(verdict.kind), .path = verdict.path.items };
+}
+
+fn intersectBranches(allocator: Allocator, left: []const eval.Branch, right: []const eval.Branch) Error![]const eval.Branch {
+    const used = try allocator.alloc(bool, right.len);
+    defer allocator.free(used);
+    @memset(used, false);
+    var common: std.ArrayList(eval.Branch) = .empty;
+    for (left) |branch| {
+        for (right, used) |candidate, *taken| {
+            if (taken.* or !std.meta.eql(branch, candidate)) continue;
+            try common.append(allocator, branch);
+            taken.* = true;
+            break;
+        }
+    }
+    return common.items;
 }
 
 const Evidence = union(enum) { none, text: []const u8, value: Value, arguments: []const Value };
@@ -414,6 +475,8 @@ const Verdict = struct {
     rejected_candidates: []const RejectedCandidate = &.{},
     effects: []const effects.Call = &.{},
     effect_difference: ?effects.Difference = null,
+    effects_match: bool = true,
+    choice_paths: []const []const ir.ExprId = &.{},
 
     fn compare(self: *Verdict, module: *const ir.CoreModule, scratch: Allocator, expected: codec.Outcome, actual: codec.Observation, pre_state: ?Value) Error!void {
         if (actual == .host_crash) {
@@ -452,8 +515,9 @@ const Verdict = struct {
         expected: []const eval.ExpectedEffect,
         actual: []const effects.Call,
     ) Error!void {
-        if (self.kind != .matched) return;
         const difference = try effects.compare(allocator, expected, actual) orelse return;
+        self.effects_match = false;
+        if (self.kind != .matched) return;
         self.kind = switch (difference.kind) {
             .missing => .effect_missing,
             .extra => .effect_extra,
@@ -468,6 +532,11 @@ const Verdict = struct {
         self.expected = if (difference.expected) |args| .{ .arguments = args } else .none;
         self.actual = if (difference.actual) |args| .{ .arguments = args } else .none;
         self.effect_difference = difference;
+    }
+
+    fn evidenceRank(self: Verdict) u8 {
+        const outcome_matches = self.kind != .status_mismatch and self.kind != .reason_mismatch;
+        return @as(u8, @intFromBool(self.effects_match)) * 2 + @intFromBool(outcome_matches);
     }
 
     // Typed observations have the same set of record fields as the corresponding
@@ -516,21 +585,19 @@ const Verdict = struct {
         try writeEvidence(&json, module, allocator, self.expected);
         try json.objectField("actual");
         try writeEvidence(&json, module, allocator, self.actual);
+        if (self.choice_paths.len != 0) {
+            try json.objectField("choice_paths");
+            try json.beginArray();
+            for (self.choice_paths) |path| try writeChoicePath(&json, module, path);
+            try json.endArray();
+        }
         if (self.rejected_candidates.len != 0) {
             try json.objectField("rejected_candidates");
             try json.beginArray();
             for (self.rejected_candidates) |candidate| {
                 try json.beginObject();
                 try json.objectField("alternatives");
-                try json.beginArray();
-                for (candidate.alternatives) |id| {
-                    if (module.expression_spans.items[@backingInt(id)]) |span| {
-                        try json.write(.{ .source = @backingInt(span.source), .start = span.start, .end = span.end });
-                    } else {
-                        try json.write(null);
-                    }
-                }
-                try json.endArray();
+                try writeChoicePath(&json, module, candidate.alternatives);
                 try json.objectField("kind");
                 try json.write(candidate.kind);
                 try json.objectField("field_path");
@@ -567,6 +634,18 @@ const Verdict = struct {
         return output.toOwnedSlice();
     }
 };
+
+fn writeChoicePath(json: *std.json.Stringify, module: *const ir.CoreModule, path: []const ir.ExprId) Error!void {
+    try json.beginArray();
+    for (path) |id| {
+        if (module.expression_spans.items[@backingInt(id)]) |span| {
+            try json.write(.{ .source = @backingInt(span.source), .start = span.start, .end = span.end });
+        } else {
+            try json.write(null);
+        }
+    }
+    try json.endArray();
+}
 
 fn writePath(json: *std.json.Stringify, path: []const PathPart) Error!void {
     try json.beginArray();

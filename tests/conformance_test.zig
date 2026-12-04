@@ -1231,3 +1231,178 @@ test "witness enumeration supplies every finite key in map inputs" {
     try expectContains(output.written(), "\"init_args\":[{\"a\":false,\"b\":false}]");
     try expectContains(output.written(), "\"args\":[{\"a\":true,\"b\":false}]");
 }
+
+test "finite replay samples from the observed choice and preserves ambiguous paths without guessing coverage" {
+    const local_laws =
+        \\machine Choice
+        \\  field account: Nat
+        \\  init()
+        \\  action pick()
+        \\  action use(amount: Nat)
+        \\  action ambiguous()
+        \\end
+        \\law :use_on_b do |state: Choice|
+        \\  state.account == 700 implies (case state.use(7) when StepResult.accepted(_) then true
+        \\  when StepResult.rejected(_) then false
+        \\  end)
+        \\end
+    ;
+    const local_proof =
+        \\require "LAWS"
+        \\implement Choice
+        \\  def init() : StepResult(Choice)
+        \\    StepResult.accepted(Choice.new(account: 0))
+        \\  end
+        \\  on pick() do
+        \\    choose
+        \\      self.with(account: 500)
+        \\    or
+        \\      self.with(account: 700)
+        \\    end
+        \\  end
+        \\  on use(amount: Nat) do
+        \\    self
+        \\  end
+        \\  on ambiguous() do
+        \\    choose
+        \\      self
+        \\    or
+        \\      self
+        \\    end
+        \\  end
+        \\end
+        \\proof :use_on_b do |state|
+        \\  qed
+        \\end
+    ;
+    const Replay = saul.conformance.replay.Session;
+    const Run = saul.conformance.coverage.Run;
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", local_laws, "PROOF", local_proof);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    var batch: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer batch.deinit();
+    try generator.generateTraces(&bundle.module, testing.allocator, "Choice", 5, 2, 8, &batch.writer);
+    try testing.expect(std.mem.indexOf(u8, batch.written(), "\"incremental\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, batch.written(), "\"steps\":[]") != null);
+
+    var coverage = try Run.init(&bundle.module, testing.allocator, "Choice");
+    defer coverage.deinit();
+    var left = try Replay.startCovered(&bundle.module, testing.allocator, &coverage, .normal);
+    defer left.deinit();
+    var right = try Replay.startCovered(&bundle.module, testing.allocator, &coverage, .normal);
+    defer right.deinit();
+    const initial = "{\"status\":\"accepted\",\"state\":{\"account\":0}}";
+    const left_state = "{\"status\":\"accepted\",\"state\":{\"account\":500}}";
+    const right_state = "{\"status\":\"accepted\",\"state\":{\"account\":700}}";
+    for ([_]*Replay{ &left, &right }, [_][]const u8{ left_state, right_state }) |replay, observation| {
+        try replay.begin(.init, "[]");
+        try expectReplayKind(replay, .init, initial, "matched");
+        try replay.begin(.action, "{\"name\":\"pick\",\"args\":[]}");
+        try expectReplayKind(replay, .action, observation, "matched");
+    }
+
+    var used_successors = false;
+    for (0..200) |seed| {
+        const one = try left.nextAction(seed);
+        defer testing.allocator.free(one);
+        const two = try right.nextAction(seed);
+        defer testing.allocator.free(two);
+        if (std.mem.indexOf(u8, one, "\"args\":[500]") != null and
+            std.mem.indexOf(u8, two, "\"args\":[700]") != null)
+        {
+            used_successors = true;
+            break;
+        }
+    }
+    try testing.expect(used_successors);
+    try left.begin(.action, "{\"name\":\"ambiguous\",\"args\":[]}");
+    const ambiguous = try left.finish(.action, left_state);
+    defer testing.allocator.free(ambiguous);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const verdict = try codec.parse(arena.allocator(), ambiguous);
+    try testing.expectEqual(2, (try codec.field(verdict, "choice_paths")).array.items.len);
+
+    var report: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer report.deinit();
+    try coverage.writeReport(bundle.sources, &report.writer);
+    const parsed_report = try codec.parse(arena.allocator(), report.written());
+    var observed_choice_count: usize = 0;
+    for ((try codec.field(parsed_report, "branches")).array.items) |branch| {
+        if (!std.mem.eql(u8, (try codec.field(branch, "kind")).string, "choice")) continue;
+        try testing.expectEqualStrings("pick", (try codec.field(branch, "action")).string);
+        observed_choice_count += 1;
+    }
+    try testing.expectEqual(2, observed_choice_count);
+
+    var witness: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer witness.deinit();
+    try saul.conformance.witness.writeSearch(&coverage, bundle.sources, testing.allocator, &.{"use_on_b"}, .{ .depth = 2, .states = 40, .inputs = 20 }, &witness.writer);
+    const search = try codec.parse(arena.allocator(), witness.written());
+    const target = (try codec.field(search, "targets")).array.items[0];
+    try testing.expectEqualStrings("found", (try codec.field(target, "status")).string);
+    const plan = try codec.field(target, "witness");
+    const steps = (try codec.field(plan, "steps")).array.items;
+    try testing.expectEqual(2, steps.len);
+    try testing.expectEqualStrings("pick", (try codec.field(try codec.field(steps[0], "action"), "name")).string);
+    try testing.expectEqualStrings("7", (try codec.field(try codec.field(steps[1], "action"), "args")).array.items[0].number_string);
+    for ([_][]const u8{ left_state, right_state }, 0..) |observed, expected_count| {
+        var replay = try Replay.startCovered(&bundle.module, testing.allocator, &coverage, .witness);
+        defer replay.deinit();
+        try replay.begin(.init, "[]");
+        try expectReplayKind(&replay, .init, initial, "matched");
+        try replay.begin(.action, "{\"name\":\"pick\",\"args\":[]}");
+        try expectReplayKind(&replay, .action, observed, "matched");
+        try replay.begin(.action, "{\"name\":\"use\",\"args\":[7]}");
+        try expectReplayKind(&replay, .action, observed, "matched");
+        try testing.expectEqual(expected_count, coverage.targets[0].count);
+    }
+
+    var shrinker = try ShrinkSession.start(&bundle.module, testing.allocator, "Choice", "{\"init_args\":[],\"steps\":[{\"action\":{\"name\":\"pick\",\"args\":[]}}]}");
+    defer shrinker.deinit();
+    try testing.expect(std.mem.indexOf(u8, shrinker.best(), "\"incremental\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, shrinker.best(), "\"expected\"") == null);
+}
+
+test "world effect cannot derive a synchronous reply from an unresolved service choice" {
+    const local_laws =
+        \\machine Choice
+        \\  field account: Nat
+        \\  world ttl: Nat
+        \\  init()
+        \\  action pick()
+        \\  effect query(snapshot: Choice): StepResult(Choice)
+        \\end
+    ;
+    const local_proof =
+        \\require "LAWS"
+        \\implement Choice
+        \\  def init() : StepResult(Choice)
+        \\    StepResult.accepted(Choice.new(account: 0))
+        \\  end
+        \\  on pick() do
+        \\    choose
+        \\      self.with(account: 1)
+        \\    or
+        \\      self.with(account: 2)
+        \\    end
+        \\  end
+        \\end
+        \\implement ChoiceWorld
+        \\  def init() : StepResult(ChoiceWorld)
+        \\    StepResult.accepted(ChoiceWorld.new(ttl: 7))
+        \\  end
+        \\  def query(self, snapshot: Choice) : ChoiceWorld_query_Effect
+        \\    ChoiceWorld_query_Effect.new(world: self, result: snapshot.pick())
+        \\  end
+        \\end
+    ;
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", local_laws, "PROOF", local_proof);
+    defer bundle.deinit();
+    try expectCompiled(&bundle);
+    try testing.expect(!try saul.verify(&bundle, testing.io));
+    const diagnostic = bundle.diagnostics.slice()[0];
+    try testing.expectEqual(.termination, diagnostic.kind);
+    try testing.expect(std.mem.indexOf(u8, diagnostic.message, "ChoiceWorld.query") != null);
+}

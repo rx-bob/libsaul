@@ -9,11 +9,15 @@ const Local = struct { name: core.SymId, origin: ?Origin };
 /// Checks structural decrease on all recursive function-call cycles and
 /// rejects circular proof rewrites. A call cycle is valid only when each
 /// possible cycle contains a call on a strict constructor subterm.
-pub fn check(module: *const core.CoreModule, diagnostics: *diag.DiagnosticBag) std.mem.Allocator.Error!bool {
+pub fn check(module: *core.CoreModule, diagnostics: *diag.DiagnosticBag) std.mem.Allocator.Error!bool {
     const start = diagnostics.len();
-    var checker = Checker{ .module = module, .diagnostics = diagnostics, .allocator = module.arena.allocator() };
+    const allocator = module.arena.allocator();
+    const choices = try allocator.alloc(bool, module.signatures.items.len);
+    @memset(choices, false);
+    var checker = Checker{ .module = module, .diagnostics = diagnostics, .allocator = allocator, .choices = choices };
     try checker.checkFunctions();
     try checker.checkProofs();
+    try checker.classifyChoices(module.machines.items);
     return diagnostics.len() == start;
 }
 
@@ -22,6 +26,7 @@ const Checker = struct {
     diagnostics: *diag.DiagnosticBag,
     allocator: std.mem.Allocator,
     edges: std.ArrayList(Edge) = .empty,
+    choices: []bool,
 
     fn report(self: *Checker, span: ?@import("../ir/span.zig").Span, comptime format: []const u8, args: anytype) std.mem.Allocator.Error!void {
         try self.diagnostics.append(.{ .kind = .termination, .span = span, .message = try std.fmt.allocPrint(self.allocator, format, args) });
@@ -58,6 +63,37 @@ const Checker = struct {
                 try self.report(null, "recursive component containing '{s}' has no common structurally decreasing parameter", .{self.signatureName(root)});
             }
         }
+    }
+
+    fn classifyChoices(self: *Checker, machines: []core.MachineMetadata) std.mem.Allocator.Error!void {
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (self.edges.items) |edge| {
+                if (self.choices[edge.to] and !self.choices[edge.from]) {
+                    self.choices[edge.from] = true;
+                    changed = true;
+                }
+            }
+        }
+        for (machines) |*machine| {
+            machine.has_choice = self.choices[@backingInt(machine.step_fn)];
+            if (self.choices[@backingInt(machine.init_fn)]) {
+                try self.rejectChoice(machine.init_fn);
+            }
+            if (machine.world_owner != null and machine.has_choice) {
+                try self.rejectChoice(machine.step_fn);
+            }
+        }
+        for (self.module.effects.items) |effect| {
+            if (self.choices[@backingInt(effect.function)]) try self.rejectChoice(effect.function);
+        }
+    }
+
+    fn rejectChoice(self: *Checker, id: core.FnId) std.mem.Allocator.Error!void {
+        const signature = self.module.signatures.items[@backingInt(id)];
+        try self.report(signature.span, "'{s}' must be deterministic because it initializes a replay or updates its live world",
+            .{self.name(signature.name)});
     }
 
     fn signatureName(self: *const Checker, index: usize) []const u8 {
@@ -191,7 +227,10 @@ const Checker = struct {
                 for (expectation.args) |arg| try self.scanExpr(from, arg, locals, parameter_count);
                 try self.scanExpr(from, expectation.next, locals, parameter_count);
             },
-            .choose => |alternatives| for (alternatives) |alternative| try self.scanExpr(from, alternative, locals, parameter_count),
+            .choose => |alternatives| {
+                self.choices[from] = true;
+                for (alternatives) |alternative| try self.scanExpr(from, alternative, locals, parameter_count);
+            },
             .match_expr => |match| {
                 try self.scanExpr(from, match.value, locals, parameter_count);
                 const source_origin = self.originOf(match.value, locals);
