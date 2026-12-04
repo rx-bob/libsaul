@@ -1,0 +1,189 @@
+const std = @import("std");
+const ir = @import("../ir/core.zig");
+const eval = @import("../kernel/eval.zig");
+const codec = @import("json_codec.zig");
+const runtime = @import("../kernel/value.zig");
+const Value = runtime.Value;
+
+pub fn generateTraces(module: *const ir.CoreModule, allocator: std.mem.Allocator, name: []const u8, seed: u64, count: u32, max_steps: u32, writer: *std.Io.Writer) codec.Error!void {
+    const info = try codec.machine(module, name);
+    var random = std.Random.Xoroshiro128.init(seed);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    var json: std.json.Stringify = .{ .writer = writer };
+    try json.beginObject();
+    try json.objectField("machine");
+    try json.write(name);
+    try json.objectField("seed");
+    try json.write(seed);
+    try json.objectField("traces");
+    try json.beginArray();
+    for (0..count) |index| {
+        _ = scratch.reset(.retain_capacity);
+        const trace = try generateTrace(module, scratch.allocator(), info, random.random(), max_steps, index % 8 != 0);
+        try codec.writeTrace(&json, module, scratch.allocator(), trace);
+    }
+    try json.endArray();
+    try json.endObject();
+}
+
+pub fn generateTrace(module: *const ir.CoreModule, allocator: std.mem.Allocator, info: ir.MachineMetadata, random: std.Random, max_steps: u32, prefer_accepted: bool) codec.Error!codec.Trace {
+    var evaluator = eval.Evaluator.init(module, allocator);
+    const signature = module.signatures.items[@backingInt(info.init_fn)];
+    const init_args = try allocator.alloc(Value, signature.params.len);
+    var result: codec.Outcome = undefined;
+    const attempts: usize = if (prefer_accepted) 16 else 1;
+    for (0..attempts) |_| {
+        for (signature.params, 0..) |parameter, index| {
+            const previous = init_args[0..index];
+            init_args[index] = try sample(module, allocator, random, .{ .id = parameter.ty }, previous, 0);
+        }
+        result = try codec.outcome(module, try evaluator.call(info.init_fn, init_args));
+        if (result == .accepted) break;
+    }
+    if (result == .rejected or max_steps == 0) return .{ .init_args = init_args, .init_result = result, .steps = &.{} };
+
+    const node = module.types.items[@backingInt(info.action_type)];
+    const actions = module.type_decls.items[node.decl orelse return error.InvalidValue].constructors;
+    if (actions.len == 0) return .{ .init_args = init_args, .init_result = result, .steps = &.{} };
+    const steps = try allocator.alloc(codec.Step, max_steps);
+    var state = result.accepted;
+    var boundaries: std.ArrayList(Value) = .empty;
+    for (steps) |*step| {
+        boundaries.clearRetainingCapacity();
+        try collectNumeric(allocator, state, &boundaries);
+        const action = actions[random.uintLessThan(usize, actions.len)];
+        const args = try allocator.alloc(Value, action.fields.len);
+        for (action.fields, args) |entry, *arg| {
+            arg.* = try sample(module, allocator, random, .{ .id = entry.ty }, boundaries.items, 0);
+        }
+        const value: Value = .{ .variant = .{ .name = action.name, .args = args } };
+        const expected = try codec.outcome(module, try evaluator.call(info.step_fn, &.{ state, value }));
+        step.* = .{ .action = value, .expected = expected };
+        if (expected == .accepted) state = expected.accepted;
+    }
+    return .{ .init_args = init_args, .init_result = result, .steps = steps };
+}
+
+pub fn collectNumeric(allocator: std.mem.Allocator, value: Value, out: *std.ArrayList(Value)) std.mem.Allocator.Error!void {
+    switch (value) {
+        .nat, .int => try out.append(allocator, value),
+        .record => |fields| for (fields) |entry| try collectNumeric(allocator, entry.value, out),
+        .variant => |variant| for (variant.args) |arg| try collectNumeric(allocator, arg, out),
+        else => {},
+    }
+}
+
+pub fn sample(module: *const ir.CoreModule, allocator: std.mem.Allocator, random: std.Random, ref: codec.TypeReference, edges: []const Value, depth: usize) codec.Error!Value {
+    if (depth >= 16) return error.InvalidValue;
+    const ty = module.types.items[@backingInt(ref.id)];
+    if (ty.kind == .parameter) {
+        const scope = ref.parameters orelse return error.InvalidValue;
+        const index = ty.param_index orelse return error.InvalidValue;
+        if (index >= scope.args.len) return error.InvalidValue;
+        return sample(module, allocator, random, .{ .id = scope.args[index], .parameters = scope.parent }, edges, depth + 1);
+    }
+    if (ty.builtin) |builtin| return switch (builtin) {
+        .nat => .{ .nat = sampleNat(random, edges) },
+        .int => .{ .int = sampleInt(random, edges) },
+        .bool => .{ .boolean = random.boolean() },
+        .symbol => .{ .symbol = @fromBackingInt(@intCast(random.uintLessThan(u32, @intCast(module.interner.count())))) },
+    };
+    const declaration = module.type_decls.items[ty.decl orelse return error.InvalidValue];
+    const scope: codec.Parameters = .{ .args = ty.type_args, .parent = ref.parameters };
+    const parameters = if (ty.kind == .application) &scope else ref.parameters;
+    return switch (declaration.kind) {
+        .record => blk: {
+            const fields = try allocator.alloc(runtime.Field, declaration.fields.len);
+            for (fields, declaration.fields) |*result, entry| {
+                result.* = .{ .name = entry.name, .value = try sample(module, allocator, random, .{ .id = entry.ty, .parameters = parameters }, edges, depth + 1) };
+            }
+            break :blk .{ .record = fields };
+        },
+        .sum => blk: {
+            const ctors = declaration.constructors;
+            if (ctors.len == 0) break :blk error.InvalidValue;
+            const start = random.uintLessThan(usize, ctors.len);
+            for (0..ctors.len) |offset| {
+                const ctor = ctors[(start + offset) % ctors.len];
+                const args = try allocator.alloc(Value, ctor.fields.len);
+                for (args, ctor.fields) |*arg, entry| {
+                    arg.* = sample(module, allocator, random, .{ .id = entry.ty, .parameters = parameters }, edges, depth + 1) catch |err| switch (err) {
+                        error.InvalidValue => break,
+                        else => return err,
+                    };
+                } else break :blk .{ .variant = .{ .name = ctor.name, .args = args } };
+            }
+            break :blk error.InvalidValue;
+        },
+        else => error.InvalidValue,
+    };
+}
+
+fn sampleNat(random: std.Random, edges: []const Value) u64 {
+    const bucket = random.uintLessThan(u8, 100);
+    if (bucket < 35 and edges.len != 0) {
+        const a = asNat(edges[random.uintLessThan(usize, edges.len)]) orelse 0;
+        const b = asNat(edges[random.uintLessThan(usize, edges.len)]) orelse 0;
+        const difference = @max(a, b) - @min(a, b);
+        return switch (random.uintLessThan(u8, 7)) {
+            0 => a,
+            1 => a -| 1,
+            2 => a +| 1,
+            3 => difference,
+            4 => difference +| 1,
+            5 => difference -| 1,
+            else => a +| b,
+        };
+    }
+    if (bucket < 60) return random.uintLessThan(u8, 3);
+    return if (random.uintLessThan(u8, 16) == 0) random.int(u32) else random.uintLessThan(u16, 1001);
+}
+
+fn sampleInt(random: std.Random, edges: []const Value) i64 {
+    const bucket = random.uintLessThan(u8, 100);
+    if (bucket < 35 and edges.len != 0) {
+        const a = asInt(edges[random.uintLessThan(usize, edges.len)]) orelse 0;
+        const b = asInt(edges[random.uintLessThan(usize, edges.len)]) orelse 0;
+        return switch (random.uintLessThan(u8, 6)) {
+            0 => a,
+            1 => a -| 1,
+            2 => a +| 1,
+            3 => a -| b,
+            4 => (a -| b) +| 1,
+            else => a +| b,
+        };
+    }
+    if (bucket < 60) return @as(i64, random.uintLessThan(u8, 5)) - 2;
+    return if (random.uintLessThan(u8, 16) == 0) random.int(i32) else @as(i64, random.uintLessThan(u16, 2001)) - 1000;
+}
+
+fn asNat(value: Value) ?u64 {
+    return switch (value) {
+        .nat => |n| n,
+        .int => |n| std.math.cast(u64, n),
+        else => null,
+    };
+}
+
+fn asInt(value: Value) ?i64 {
+    return switch (value) {
+        .nat => |n| std.math.cast(i64, n),
+        .int => |n| n,
+        else => null,
+    };
+}
+
+pub fn simulate(module: *const ir.CoreModule, allocator: std.mem.Allocator, info: ir.MachineMetadata, init_args: []const Value, actions: []const Value) codec.Error!codec.Trace {
+    var evaluator = eval.Evaluator.init(module, allocator);
+    const init_result = try codec.outcome(module, try evaluator.call(info.init_fn, init_args));
+    if (init_result == .rejected) return .{ .init_args = init_args, .init_result = init_result, .steps = &.{} };
+    var state = init_result.accepted;
+    const steps = try allocator.alloc(codec.Step, actions.len);
+    for (steps, actions) |*step, action| {
+        const result = try codec.outcome(module, try evaluator.call(info.step_fn, &.{ state, action }));
+        step.* = .{ .action = action, .expected = result };
+        if (result == .accepted) state = result.accepted;
+    }
+    return .{ .init_args = init_args, .init_result = init_result, .steps = steps };
+}

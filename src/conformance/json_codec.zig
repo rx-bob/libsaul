@@ -1,0 +1,283 @@
+const std = @import("std");
+const ir = @import("../ir/core.zig");
+const eval = @import("../kernel/eval.zig");
+const runtime = @import("../kernel/value.zig");
+pub const Value = runtime.Value;
+
+pub const Outcome = union(enum) { accepted: Value, rejected: ir.SymId };
+pub const Step = struct { action: Value, expected: Outcome };
+pub const Trace = struct { init_args: []const Value, init_result: Outcome, steps: []const Step };
+pub const Error = eval.Error || error{ InvalidJson, UnknownMachine, InvalidValue, InvalidOutcome, WriteFailed };
+
+pub fn machine(module: *const ir.CoreModule, name: []const u8) Error!ir.MachineMetadata {
+    for (module.machines.items) |entry| {
+        if (std.mem.eql(u8, module.interner.get(entry.name), name)) return entry;
+    }
+    return error.UnknownMachine;
+}
+
+pub fn shortName(name: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| name[dot + 1 ..] else name;
+}
+
+pub fn outcome(module: *const ir.CoreModule, value: Value) Error!Outcome {
+    if (value != .variant or value.variant.args.len != 1) return error.InvalidOutcome;
+    const variant = shortName(module.interner.get(value.variant.name));
+    if (std.mem.eql(u8, variant, "accepted")) return .{ .accepted = value.variant.args[0] };
+    if (std.mem.eql(u8, variant, "rejected") and value.variant.args[0] == .symbol)
+        return .{ .rejected = value.variant.args[0].symbol };
+    return error.InvalidOutcome;
+}
+
+pub fn writeValue(json: *std.json.Stringify, module: *const ir.CoreModule, allocator: std.mem.Allocator, value: Value) Error!void {
+    switch (value) {
+        .nat => |n| try json.write(n),
+        .int => |n| try json.write(n),
+        .big_nat, .big_int => |n| {
+            const number = try n.toStringAlloc(allocator, 10, .lower);
+            defer allocator.free(number);
+            try json.beginWriteRaw();
+            try json.writer.writeAll(number);
+            json.endWriteRaw();
+        },
+        .boolean => |flag| try json.write(flag),
+        .symbol => |id| {
+            try json.beginObject();
+            try json.objectField("$sym");
+            try json.write(module.interner.get(id));
+            try json.endObject();
+        },
+        .record => |fields| {
+            try json.beginObject();
+            for (fields) |entry| {
+                try json.objectField(module.interner.get(entry.name));
+                try writeValue(json, module, allocator, entry.value);
+            }
+            try json.endObject();
+        },
+        .variant => |variant| {
+            try json.beginObject();
+            try json.objectField("$variant");
+            try json.write(shortName(module.interner.get(variant.name)));
+            try json.objectField("$args");
+            try writeValues(json, module, allocator, variant.args);
+            try json.endObject();
+        },
+    }
+}
+
+fn writeValues(json: *std.json.Stringify, module: *const ir.CoreModule, allocator: std.mem.Allocator, values: []const Value) Error!void {
+    try json.beginArray();
+    for (values) |value| try writeValue(json, module, allocator, value);
+    try json.endArray();
+}
+
+fn writeOutcome(json: *std.json.Stringify, module: *const ir.CoreModule, allocator: std.mem.Allocator, result: Outcome) Error!void {
+    try json.beginObject();
+    try json.objectField("status");
+    try json.write(@tagName(result));
+    switch (result) {
+        .accepted => |state| {
+            try json.objectField("state");
+            try writeValue(json, module, allocator, state);
+        },
+        .rejected => |reason| {
+            try json.objectField("reason");
+            try json.write(module.interner.get(reason));
+        },
+    }
+    try json.endObject();
+}
+
+pub fn writeTrace(json: *std.json.Stringify, module: *const ir.CoreModule, allocator: std.mem.Allocator, trace: Trace) Error!void {
+    try json.beginObject();
+    try json.objectField("init_args");
+    try writeValues(json, module, allocator, trace.init_args);
+    try json.objectField("init_result");
+    try writeOutcome(json, module, allocator, trace.init_result);
+    try json.objectField("steps");
+    try json.beginArray();
+    for (trace.steps) |step| {
+        if (step.action != .variant) return error.InvalidValue;
+        try json.beginObject();
+        try json.objectField("action");
+        try json.beginObject();
+        try json.objectField("name");
+        try json.write(shortName(module.interner.get(step.action.variant.name)));
+        try json.objectField("args");
+        try writeValues(json, module, allocator, step.action.variant.args);
+        try json.endObject();
+        try json.objectField("expected");
+        try writeOutcome(json, module, allocator, step.expected);
+        try json.endObject();
+    }
+    try json.endArray();
+    try json.endObject();
+}
+
+pub fn encodeTrace(allocator: std.mem.Allocator, module: *const ir.CoreModule, trace: Trace) Error![]u8 {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    errdefer output.deinit();
+    var json: std.json.Stringify = .{ .writer = &output.writer };
+    try writeTrace(&json, module, allocator, trace);
+    return output.toOwnedSlice();
+}
+
+pub const Parameters = struct { args: []const ir.TypeId, parent: ?*const Parameters };
+pub const TypeReference = struct { id: ir.TypeId, parameters: ?*const Parameters = null };
+
+pub fn parse(allocator: std.mem.Allocator, input: []const u8) Error!std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, allocator, input, .{
+        .parse_numbers = false,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidJson,
+    };
+}
+
+pub fn decodeValue(module: *ir.CoreModule, allocator: std.mem.Allocator, id: ir.TypeId, json: std.json.Value) Error!Value {
+    return decode(module, allocator, .{ .id = id }, json, 0);
+}
+
+fn decode(module: *ir.CoreModule, allocator: std.mem.Allocator, ref: TypeReference, json: std.json.Value, depth: usize) Error!Value {
+    if (depth >= 256 or @backingInt(ref.id) >= module.types.items.len) return error.InvalidValue;
+    const ty = module.types.items[@backingInt(ref.id)];
+    if (ty.kind == .parameter) {
+        const scope = ref.parameters orelse return error.InvalidValue;
+        const index = ty.param_index orelse return error.InvalidValue;
+        if (index >= scope.args.len) return error.InvalidValue;
+        return decode(module, allocator, .{ .id = scope.args[index], .parameters = scope.parent }, json, depth + 1);
+    }
+    if (ty.builtin) |builtin| return switch (builtin) {
+        .bool => if (json == .bool) .{ .boolean = json.bool } else error.InvalidValue,
+        .nat => parseNumber(json, true, allocator),
+        .int => parseNumber(json, false, allocator),
+        .symbol => blk: {
+            const symbol = try field(json, "$sym");
+            if (symbol != .string or json.object.count() != 1) break :blk error.InvalidValue;
+            break :blk .{ .symbol = try module.intern(symbol.string) };
+        },
+    };
+    const declaration_id = ty.decl orelse return error.InvalidValue;
+    if (declaration_id >= module.type_decls.items.len) return error.InvalidValue;
+    const declaration = module.type_decls.items[declaration_id];
+    const scope: Parameters = .{ .args = ty.type_args, .parent = ref.parameters };
+    const parameters = if (ty.kind == .application) &scope else ref.parameters;
+    return switch (declaration.kind) {
+        .record => blk: {
+            if (json != .object or json.object.count() != declaration.fields.len) break :blk error.InvalidValue;
+            const fields = try allocator.alloc(runtime.Field, declaration.fields.len);
+            for (declaration.fields, fields) |entry, *out| {
+                const item = try field(json, module.interner.get(entry.name));
+                out.* = .{ .name = entry.name, .value = try decode(module, allocator, .{ .id = entry.ty, .parameters = parameters }, item, depth + 1) };
+            }
+            break :blk .{ .record = fields };
+        },
+        .sum => variant: {
+            if (json != .object or json.object.count() != 2) break :variant error.InvalidValue;
+            break :variant decodeVariant(module, allocator, declaration, parameters, try field(json, "$variant"), try field(json, "$args"), depth);
+        },
+        else => error.InvalidValue,
+    };
+}
+
+fn decodeVariant(module: *ir.CoreModule, allocator: std.mem.Allocator, declaration: ir.TypeDecl, parameters: ?*const Parameters, name: std.json.Value, args: std.json.Value, depth: usize) Error!Value {
+    if (name != .string or args != .array) return error.InvalidValue;
+    for (declaration.constructors) |ctor| {
+        if (!std.mem.eql(u8, name.string, shortName(module.interner.get(ctor.name)))) continue;
+        if (args.array.items.len != ctor.fields.len) return error.InvalidValue;
+        const values = try allocator.alloc(Value, ctor.fields.len);
+        for (ctor.fields, args.array.items, values) |entry, input, *out| {
+            out.* = try decode(module, allocator, .{ .id = entry.ty, .parameters = parameters }, input, depth + 1);
+        }
+        return .{ .variant = .{ .name = ctor.name, .args = values } };
+    }
+    return error.InvalidValue;
+}
+
+fn parseNumber(json: std.json.Value, natural: bool, allocator: std.mem.Allocator) Error!Value {
+    if (json == .integer) {
+        if (!natural) return .{ .int = json.integer };
+        return .{ .nat = std.math.cast(u64, json.integer) orelse return error.InvalidValue };
+    }
+    if (json != .number_string) return error.InvalidValue;
+    const text = json.number_string;
+    const digits = if (text.len != 0 and text[0] == '-') text[1..] else text;
+    if (digits.len == 0) return error.InvalidValue;
+    for (digits) |digit| if (!std.ascii.isDigit(digit)) return error.InvalidValue;
+    if (natural) {
+        if (std.fmt.parseUnsigned(u64, text, 10)) |n| return .{ .nat = n } else |err| {
+            if (err != error.Overflow) return error.InvalidValue;
+        }
+    } else {
+        if (std.fmt.parseInt(i64, text, 10)) |n| return .{ .int = n } else |err| {
+            if (err != error.Overflow) return error.InvalidValue;
+        }
+    }
+    var number = try std.math.big.int.Managed.init(allocator);
+    errdefer number.deinit();
+    number.setString(10, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidValue,
+    };
+    return if (natural) .{ .big_nat = number.toConst() } else .{ .big_int = number.toConst() };
+}
+
+pub fn field(json: std.json.Value, key: []const u8) Error!std.json.Value {
+    if (json != .object) return error.InvalidValue;
+    return json.object.get(key) orelse error.InvalidValue;
+}
+
+pub fn decodeArgs(module: *ir.CoreModule, allocator: std.mem.Allocator, machine_info: ir.MachineMetadata, json: std.json.Value) Error![]const Value {
+    const params = module.signatures.items[@backingInt(machine_info.init_fn)].params;
+    if (json != .array or json.array.items.len != params.len) return error.InvalidValue;
+    const values = try allocator.alloc(Value, params.len);
+    for (params, json.array.items, values) |parameter, item, *result| {
+        result.* = try decodeValue(module, allocator, parameter.ty, item);
+    }
+    return values;
+}
+
+pub fn decodeAction(module: *ir.CoreModule, allocator: std.mem.Allocator, machine_info: ir.MachineMetadata, json: std.json.Value) Error!Value {
+    const name = try field(json, "name");
+    const args = try field(json, "args");
+    if (json.object.count() != 2) return error.InvalidValue;
+    const action_type = module.types.items[@backingInt(machine_info.action_type)];
+    const declaration = module.type_decls.items[action_type.decl orelse return error.InvalidValue];
+    return decodeVariant(module, allocator, declaration, null, name, args, 0);
+}
+
+pub fn evalMachineInitJson(module: *ir.CoreModule, allocator: std.mem.Allocator, name: []const u8, input: []const u8, writer: *std.Io.Writer) Error!void {
+    const info = try machine(module, name);
+    const args = try decodeArgs(module, allocator, info, try parse(allocator, input));
+    var evaluator = eval.Evaluator.init(module, allocator);
+    const result = try outcome(module, try evaluator.call(info.init_fn, args));
+    var json: std.json.Stringify = .{ .writer = writer };
+    try writeOutcome(&json, module, allocator, result);
+}
+
+pub fn evalMachineStepJson(module: *ir.CoreModule, allocator: std.mem.Allocator, name: []const u8, state_input: []const u8, action_input: []const u8, writer: *std.Io.Writer) Error!void {
+    const info = try machine(module, name);
+    const state = try decodeValue(module, allocator, info.state_type, try parse(allocator, state_input));
+    const action = try decodeAction(module, allocator, info, try parse(allocator, action_input));
+    var evaluator = eval.Evaluator.init(module, allocator);
+    const result = try outcome(module, try evaluator.call(info.step_fn, &.{ state, action }));
+    var json: std.json.Stringify = .{ .writer = writer };
+    try writeOutcome(&json, module, allocator, result);
+}
+
+test "canonical JSON preserves full Nat range and wider intermediates" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    var module = try ir.CoreModule.init(std.testing.allocator);
+    defer module.deinit();
+    const allocator = memory.allocator();
+    for ([_][]const u8{ "0", "18446744073709551615", "18446744073709551616" }) |literal| {
+        var output: std.Io.Writer.Allocating = .init(allocator);
+        var json: std.json.Stringify = .{ .writer = &output.writer };
+        const value = try decodeValue(&module, allocator, @fromBackingInt(@intCast(1)), try parse(allocator, literal));
+        try writeValue(&json, &module, allocator, value);
+        try std.testing.expectEqualStrings(literal, output.written());
+    }
+    try std.testing.expectError(error.InvalidJson, parse(allocator, "[broken]"));
+}

@@ -27,11 +27,17 @@ pub const kernel = struct {
     pub const proofcheck = @import("kernel/proofcheck.zig");
 };
 
+pub const conformance = struct {
+    pub const json_codec = @import("conformance/json_codec.zig");
+    pub const generator = @import("conformance/generator.zig");
+};
+
 test {
     _ = kernel.typecheck;
     _ = kernel.trust;
     _ = kernel.termination;
     _ = kernel.eval;
+    _ = conformance.json_codec;
     std.testing.refAllDecls(@This());
 }
 
