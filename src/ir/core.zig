@@ -1,0 +1,189 @@
+const std = @import("std");
+const Interner = @import("interner.zig").Interner;
+const Span = @import("span.zig").Span;
+
+pub const SymId = @import("interner.zig").SymId;
+pub const TypeId = enum(u32) { _ };
+pub const ExprId = enum(u32) { _ };
+pub const PropId = enum(u32) { _ };
+pub const ProofId = enum(u32) { _ };
+pub const FnId = enum(u32) { _ };
+pub const MachineId = enum(u32) { _ };
+
+pub const Role = enum { prelude, laws, proof };
+pub const TypeKind = enum { builtin, sum, record, parameter, application };
+pub const BuiltinType = enum { bool, nat, int, symbol };
+pub const TypeNode = struct { name: SymId, kind: TypeKind, builtin: ?BuiltinType = null, decl: ?u32 = null, type_args: []const TypeId = &.{}, param_index: ?u16 = null };
+pub const TypeParam = struct { name: SymId };
+pub const Field = struct { name: SymId, ty: TypeId };
+pub const Constructor = struct { name: SymId, fields: []const Field };
+pub const TypeDecl = struct {
+    name: SymId,
+    kind: TypeKind,
+    params: []const TypeParam = &.{},
+    fields: []const Field = &.{},
+    constructors: []const Constructor = &.{},
+    role: Role = .laws,
+    span: ?Span = null,
+};
+
+pub const Param = struct { name: SymId, ty: TypeId };
+pub const FnSig = struct { name: SymId, params: []const Param, result: TypeId, type_params: []const TypeParam = &.{}, role: Role, span: ?Span = null };
+pub const FnDef = struct { sig: FnId, body: ?ExprId, role: Role, span: ?Span = null };
+pub const LawDecl = struct { name: SymId, binders: []const Param, proposition: PropId, role: Role, span: ?Span = null };
+pub const ProofDecl = struct { name: SymId, body: ?ProofId = null, init_body: ?ProofId = null, step_body: ?ProofId = null, role: Role, span: ?Span = null };
+pub const MachineMetadata = struct { name: SymId, state_type: TypeId, action_type: TypeId, init_fn: FnId, step_fn: FnId };
+
+pub const Expr = union(enum) {
+    variable: SymId,
+    nat: u64,
+    int: i64,
+    boolean: bool,
+    symbol: SymId,
+    constructor: struct { name: SymId, args: []const ExprId },
+    record_init: struct { ty: TypeId, fields: []const FieldValue },
+    record_with: struct { base: ExprId, fields: []const FieldValue },
+    field_get: struct { base: ExprId, field: SymId },
+    call: struct { function: FnId, args: []const ExprId },
+    let_bind: struct { name: SymId, value: ExprId, body: ExprId },
+    if_expr: struct { condition: PropId, then_expr: ExprId, else_expr: ExprId },
+    match_expr: struct { value: ExprId, arms: []const MatchArm },
+};
+pub const FieldValue = struct { name: SymId, value: ExprId };
+pub const Pattern = union(enum) { wildcard, bind: SymId, constructor: struct { name: SymId, fields: []const Pattern } };
+pub const MatchArm = struct { pattern: Pattern, value: ExprId };
+
+pub const Prop = union(enum) {
+    eq: struct { lhs: ExprId, rhs: ExprId },
+    neq: struct { lhs: ExprId, rhs: ExprId },
+    and_prop: struct { lhs: PropId, rhs: PropId },
+    or_prop: struct { lhs: PropId, rhs: PropId },
+    implies_prop: struct { lhs: PropId, rhs: PropId },
+    not_prop: PropId,
+    forall_prop: struct { binders: []const Param, body: PropId },
+    term_bool: ExprId,
+};
+
+pub const Proof = union(enum) {
+    qed,
+    refl,
+    sequence: []const ProofId,
+    rewrite: struct { law: SymId, args: []const ExprId = &.{}, reverse: bool = false },
+    cases: struct { value: ExprId, branches: []const ProofBranch },
+    induct: struct { value: ExprId, branches: []const ProofBranch },
+    have: struct { proposition: PropId, proof: ProofId, next: ProofId },
+    split_if: struct { branches: []const ProofId },
+};
+pub const ProofBranch = struct { constructor: SymId, binders: []const SymId = &.{}, proof: ProofId };
+
+/// All node and string storage is backed by one arena. Nodes refer to other
+/// nodes by compact IDs, never pointers.
+pub const CoreModule = struct {
+    arena: *std.heap.ArenaAllocator,
+    backing_allocator: std.mem.Allocator,
+    interner: Interner,
+    types: std.ArrayList(TypeNode) = .empty,
+    type_decls: std.ArrayList(TypeDecl) = .empty,
+    type_spans: std.ArrayList(?Span) = .empty,
+    signatures: std.ArrayList(FnSig) = .empty,
+    definitions: std.ArrayList(FnDef) = .empty,
+    expressions: std.ArrayList(Expr) = .empty,
+    expression_spans: std.ArrayList(?Span) = .empty,
+    propositions: std.ArrayList(Prop) = .empty,
+    proposition_spans: std.ArrayList(?Span) = .empty,
+    proofs: std.ArrayList(Proof) = .empty,
+    proof_spans: std.ArrayList(?Span) = .empty,
+    laws: std.ArrayList(LawDecl) = .empty,
+    proof_decls: std.ArrayList(ProofDecl) = .empty,
+    machines: std.ArrayList(MachineMetadata) = .empty,
+
+    pub fn init(backing_allocator: std.mem.Allocator) std.mem.Allocator.Error!CoreModule {
+        const arena = try backing_allocator.create(std.heap.ArenaAllocator);
+        arena.* = std.heap.ArenaAllocator.init(backing_allocator);
+        errdefer {
+            arena.deinit();
+            backing_allocator.destroy(arena);
+        }
+        var module = CoreModule{ .arena = arena, .backing_allocator = backing_allocator, .interner = Interner.init(arena.allocator()) };
+        try module.addBuiltins();
+        try @import("prelude.zig").bootstrap(&module);
+        return module;
+    }
+
+    pub fn deinit(self: *CoreModule) void {
+        self.arena.deinit();
+        self.backing_allocator.destroy(self.arena);
+    }
+    pub fn allocator(self: *CoreModule) std.mem.Allocator { return self.arena.allocator(); }
+
+    pub fn intern(self: *CoreModule, text: []const u8) std.mem.Allocator.Error!SymId { return self.interner.intern(text); }
+
+    pub fn addType(self: *CoreModule, node: TypeNode) std.mem.Allocator.Error!TypeId {
+        return self.addTypeWithSpan(node, null);
+    }
+    pub fn addTypeWithSpan(self: *CoreModule, node: TypeNode, span: ?Span) std.mem.Allocator.Error!TypeId {
+        const id: TypeId = @enumFromInt(self.types.items.len);
+        try self.types.append(self.allocator(), node);
+        try self.type_spans.append(self.allocator(), span);
+        return id;
+    }
+    pub fn addTypeDecl(self: *CoreModule, decl: TypeDecl) std.mem.Allocator.Error!u32 {
+        const id: u32 = @intCast(self.type_decls.items.len);
+        try self.type_decls.append(self.allocator(), decl);
+        return id;
+    }
+    pub fn addSignature(self: *CoreModule, sig: FnSig) std.mem.Allocator.Error!FnId {
+        const id: FnId = @enumFromInt(self.signatures.items.len);
+        try self.signatures.append(self.allocator(), sig);
+        return id;
+    }
+    pub fn addDefinition(self: *CoreModule, definition: FnDef) std.mem.Allocator.Error!void { try self.definitions.append(self.allocator(), definition); }
+    pub fn addExpression(self: *CoreModule, expression: Expr) std.mem.Allocator.Error!ExprId {
+        return self.addExpressionWithSpan(expression, null);
+    }
+    pub fn addExpressionWithSpan(self: *CoreModule, expression: Expr, span: ?Span) std.mem.Allocator.Error!ExprId {
+        const id: ExprId = @enumFromInt(self.expressions.items.len);
+        try self.expressions.append(self.allocator(), expression);
+        try self.expression_spans.append(self.allocator(), span);
+        return id;
+    }
+    pub fn addProposition(self: *CoreModule, proposition: Prop) std.mem.Allocator.Error!PropId {
+        return self.addPropositionWithSpan(proposition, null);
+    }
+    pub fn addPropositionWithSpan(self: *CoreModule, proposition: Prop, span: ?Span) std.mem.Allocator.Error!PropId {
+        const id: PropId = @enumFromInt(self.propositions.items.len);
+        try self.propositions.append(self.allocator(), proposition);
+        try self.proposition_spans.append(self.allocator(), span);
+        return id;
+    }
+    pub fn addProof(self: *CoreModule, proof: Proof) std.mem.Allocator.Error!ProofId {
+        return self.addProofWithSpan(proof, null);
+    }
+    pub fn addProofWithSpan(self: *CoreModule, proof: Proof, span: ?Span) std.mem.Allocator.Error!ProofId {
+        const id: ProofId = @enumFromInt(self.proofs.items.len);
+        try self.proofs.append(self.allocator(), proof);
+        try self.proof_spans.append(self.allocator(), span);
+        return id;
+    }
+    pub fn addLaw(self: *CoreModule, law: LawDecl) std.mem.Allocator.Error!void { try self.laws.append(self.allocator(), law); }
+    pub fn addProofDecl(self: *CoreModule, proof_decl: ProofDecl) std.mem.Allocator.Error!void { try self.proof_decls.append(self.allocator(), proof_decl); }
+
+    fn addBuiltins(self: *CoreModule) std.mem.Allocator.Error!void {
+        inline for (.{ .{ "Bool", BuiltinType.bool }, .{ "Nat", BuiltinType.nat }, .{ "Int", BuiltinType.int }, .{ "Symbol", BuiltinType.symbol } }) |entry| {
+            const name = try self.intern(entry[0]);
+            const constructors: []const Constructor = if (entry[1] == .nat)
+                try self.allocator().dupe(Constructor, &.{
+                    .{ .name = try self.intern("Nat.zero"), .fields = &.{} },
+                    .{ .name = try self.intern("Nat.succ"), .fields = try self.allocator().dupe(Field, &.{.{ .name = try self.intern("pred"), .ty = @enumFromInt(1) }}) },
+                })
+            else if (entry[1] == .bool)
+                try self.allocator().dupe(Constructor, &.{
+                    .{ .name = try self.intern("true"), .fields = &.{} },
+                    .{ .name = try self.intern("false"), .fields = &.{} },
+                })
+            else &.{};
+            const decl_id = try self.addTypeDecl(.{ .name = name, .kind = if (constructors.len == 0) .builtin else .sum, .constructors = constructors, .role = .prelude });
+            _ = try self.addType(.{ .name = name, .kind = .builtin, .builtin = entry[1], .decl = decl_id });
+        }
+    }
+};

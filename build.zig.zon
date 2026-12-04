@@ -1,0 +1,8 @@
+.{
+    .name = .libsaul,
+    .version = "0.1.0",
+    .fingerprint = 0x3ba08df5fff4521c,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", ".gitignore", "src" },
+}

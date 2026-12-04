@@ -1,0 +1,30 @@
+const std = @import("std");
+
+pub const ir = struct {
+    pub const span = @import("ir/span.zig");
+    pub const diagnostics = @import("ir/diagnostics.zig");
+    pub const interner = @import("ir/interner.zig");
+    pub const core = @import("ir/core.zig");
+    pub const prelude = @import("ir/prelude.zig");
+};
+
+test {
+    std.testing.refAllDecls(@This());
+}
+
+test "CoreModule initializes the complete prelude" {
+    var module = try ir.core.CoreModule.init(std.testing.allocator);
+    defer module.deinit();
+    try std.testing.expectEqual(@as(usize, 8), module.type_decls.items.len);
+    try std.testing.expectEqual(@as(usize, 10), module.laws.items.len);
+    try std.testing.expectEqual(module.laws.items.len, module.proof_decls.items.len);
+    try std.testing.expect(module.signatures.items.len >= 20);
+}
+
+test "diagnostic bag carries proof failure detail" {
+    var bag = ir.diagnostics.DiagnosticBag.init(std.testing.allocator);
+    defer bag.deinit();
+    try bag.append(.{ .kind = .proof_failure, .message = "goal remains", .normalized_goal = "x == x" });
+    try std.testing.expectEqual(@as(usize, 1), bag.len());
+    try std.testing.expectEqualStrings("x == x", bag.slice()[0].normalized_goal.?);
+}
