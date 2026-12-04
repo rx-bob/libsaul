@@ -644,6 +644,14 @@ const Checker = struct {
         return false;
     }
 
+    fn isEmptyOption(self: *Checker, id: core.ExprId) bool {
+        if (@backingInt(id) >= self.module.expressions.items.len) return false;
+        return switch (self.module.expressions.items[@backingInt(id)]) {
+            .constructor => |ctor| ctor.args.len == 0 and std.mem.eql(u8, self.symbol(ctor.name), "Option.none"),
+            else => false,
+        };
+    }
+
     fn checkProp(self: *Checker, prop_id: core.PropId, locals: *std.ArrayList(Binding), type_parameter_count: usize) std.mem.Allocator.Error!void {
         const index = @backingInt(prop_id);
         if (index >= self.module.propositions.items.len) {
@@ -653,15 +661,18 @@ const Checker = struct {
         const prop = self.module.propositions.items[index];
         const span = self.module.proposition_spans.items[index];
         switch (prop) {
-            .eq => |equality| {
-                const lhs = try self.infer(equality.lhs, locals, type_parameter_count, null);
-                const rhs = try self.infer(equality.rhs, locals, type_parameter_count, null);
-                if (lhs) |left| if (rhs) |right| if (!self.sameType(left, right) and !ranges.numericCompatible(self.module, left, right)) try self.typeMismatch(span, left, right, "equality");
-            },
-            .neq => |equality| {
-                const lhs = try self.infer(equality.lhs, locals, type_parameter_count, null);
-                const rhs = try self.infer(equality.rhs, locals, type_parameter_count, null);
-                if (lhs) |left| if (rhs) |right| if (!self.sameType(left, right) and !ranges.numericCompatible(self.module, left, right)) try self.typeMismatch(span, left, right, "equality");
+            inline .eq, .neq => |equality| {
+                // A nullary Option constructor needs the other operand's element type.
+                const flipped = self.isEmptyOption(equality.lhs);
+                const first = if (flipped) equality.rhs else equality.lhs;
+                const second = if (flipped) equality.lhs else equality.rhs;
+                const before = self.diagnostics.len();
+                const first_ty = try self.infer(first, locals, type_parameter_count, null);
+                const second_ty = try self.infer(second, locals, type_parameter_count, if (self.isEmptyOption(second)) first_ty else null);
+                if (first_ty == null or second_ty == null) {
+                    if (self.diagnostics.len() == before) try self.errorAt(span, "cannot determine compatible operand types for equality", .{});
+                }
+                if (first_ty) |a| if (second_ty) |b| if (!self.sameType(a, b) and !ranges.numericCompatible(self.module, a, b)) try self.typeMismatch(span, a, b, "equality");
             },
             .and_prop => |binary| {
                 try self.checkProp(binary.lhs, locals, type_parameter_count);

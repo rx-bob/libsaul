@@ -1804,3 +1804,45 @@ test "constructor payloads carry numeric destination bounds through nested appli
     try testing.expect(!try saul.verify(&invalid, testing.io));
     try expectBoundDiagnostic(&invalid, "cannot prove value is within Nat(0..30)");
 }
+
+test "optional map comparisons infer the empty arm in either position" {
+    const Replay = saul.conformance.replay.Session;
+    const option_laws = map_laws ++
+        \\
+        \\law :empty_symmetric do |table: Map(Topic, Option(Option(Account))), key: Topic|
+        \\  implies table.lookup(key) == Option.none, Option.none == table.lookup(key)
+        \\end
+    ;
+    const update = "self.with(routing: self.routing.updated(topic, Option.some(account)), reverse_index: self.reverse_index.updated(topic, Option.some(account)))";
+    const option_proof = try std.mem.replaceOwned(u8, testing.allocator, map_proof ++ "\nproof :empty_symmetric do |table, key|\n  qed\nend\n", update, "if Option.none == self.routing.lookup(topic)\n      " ++ update ++ "\n    else\n      self\n    end");
+    defer testing.allocator.free(option_proof);
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", option_laws, "PROOF", option_proof);
+    defer bundle.deinit();
+    try expectCompiled(&bundle);
+    const verified = try saul.verify(&bundle, testing.io);
+    try expectCompiled(&bundle);
+    try testing.expect(verified);
+    var replay = try Replay.start(&bundle.module, testing.allocator, "FiniteTopicRouter");
+    defer replay.deinit();
+    try replay.begin(.init, map_init_args);
+    try expectReplayKind(&replay, .init, "{\"status\":\"accepted\",\"state\":" ++ map_init_state ++ "}", "matched");
+    try replay.begin(.action, map_route);
+    try expectReplayKind(&replay, .action, "{\"status\":\"accepted\",\"state\":" ++ map_route_state ++ "}", "matched");
+    const again = try std.mem.replaceOwned(u8, testing.allocator, map_route, "first", "second");
+    defer testing.allocator.free(again);
+    try replay.begin(.action, again);
+    try expectReplayKind(&replay, .action, "{\"status\":\"accepted\",\"state\":" ++ map_route_state ++ "}", "matched");
+}
+
+test "empty option comparisons retain type and ambiguity diagnostics" {
+    for ([_][]const u8{ "Option.none == Option.none", "table.lookup(key) == Option.some(true)", "Option.some(true) == table.lookup(key)" }) |condition| {
+        const invalid_laws = try std.fmt.allocPrint(testing.allocator, "{s}\nlaw :invalid_option do |table: Map(Topic, Option(Account)), key: Topic|\n  {s}\nend\n", .{ map_laws, condition });
+        defer testing.allocator.free(invalid_laws);
+        var bundle = try Bundle.compile(testing.allocator, "LAWS", invalid_laws, "PROOF", map_proof);
+        defer bundle.deinit();
+        try testing.expect(!try saul.kernel.typecheck.check(&bundle.module, &bundle.diagnostics));
+        for (bundle.diagnostics.slice()) |entry| {
+            if (entry.kind == .type_error and entry.span != null) break;
+        } else return error.MissingScopedTypeError;
+    }
+}
