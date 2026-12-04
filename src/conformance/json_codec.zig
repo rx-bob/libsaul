@@ -208,14 +208,16 @@ pub fn describeMachineJson(module: *const ir.CoreModule, allocator: std.mem.Allo
     const init = try schema.members(module.signatures.items[@backingInt(info.init_fn)].params, null);
     const state_id = try schema.typeRef(info.state_type, null);
     const action_id = try schema.typeRef(info.action_type, null);
+    const world_id = if (world(module, info)) |associated| try schema.typeRef(associated.state_type, null) else null;
     try schema.completeDeclarations();
     std.json.Stringify.value(.{
         .ok = true,
-        .schema_version = .{ .major = @as(u32, 1), .minor = @as(u32, 2) },
+        .schema_version = .{ .major = @as(u32, 1), .minor = @as(u32, 3) },
         .machine = module.interner.get(info.name),
         .init = init,
         .state_type = state_id,
         .action_type = action_id,
+        .world_type = world_id,
         .types = schema.types.items,
     }, .{ .emit_null_optional_fields = false }, writer) catch return error.WriteFailed;
 }

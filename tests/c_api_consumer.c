@@ -7,13 +7,30 @@ static SaulBytes input(const char *text) {
     return (SaulBytes){ (const uint8_t *)text, strlen(text) };
 }
 
-static bool contains(SaulBytes bytes, const char *text) {
+static const uint8_t *find_text(SaulBytes bytes, const char *text) {
     size_t len = strlen(text);
-    if (!bytes.ptr || bytes.len < len) return false;
+    if (!bytes.ptr || bytes.len < len) return NULL;
     for (size_t i = 0; i <= bytes.len - len; ++i) {
-        if (memcmp(bytes.ptr + i, text, len) == 0) return true;
+        if (memcmp(bytes.ptr + i, text, len) == 0) return bytes.ptr + i;
     }
-    return false;
+    return NULL;
+}
+
+static bool contains(SaulBytes bytes, const char *text) {
+    return find_text(bytes, text) != NULL;
+}
+
+static size_t read_schema_id(SaulBytes bytes, const char *prefix) {
+    const uint8_t *match = find_text(bytes, prefix);
+    assert(match);
+    const uint8_t *cursor = match + strlen(prefix);
+    const uint8_t *end = bytes.ptr + bytes.len;
+    assert(cursor < end && *cursor >= '0' && *cursor <= '9');
+    size_t id = 0;
+    while (cursor < end && *cursor >= '0' && *cursor <= '9') {
+        id = id * 10 + (*cursor++ - '0');
+    }
+    return id;
 }
 
 static void expect_and_free(SaulBytes bytes, const char *text) {
@@ -154,8 +171,9 @@ static void test_machine_description(void) {
     saul_bundle_free(bundle);
     assert(first.ptr && second.ptr && first.len == second.len);
     assert(memcmp(first.ptr, second.ptr, first.len) == 0);
-    assert(contains(first, "\"schema_version\":{\"major\":1,\"minor\":2}"));
+    assert(contains(first, "\"schema_version\":{\"major\":1,\"minor\":3}"));
     assert(contains(first, "\"machine\":\"Account\""));
+    assert(!contains(first, "\"world_type\""));
     assert(contains(first, "\"init\":[{\"name\":\"initial\",\"type\":0},{\"name\":\"minimum\",\"type\":0}]"));
     assert(contains(first, "\"id\":0,\"kind\":\"scalar\",\"name\":\"Nat\""));
     assert(contains(first, "\"fields\":[{\"name\":\"balance\",\"type\":0}]"));
@@ -553,18 +571,43 @@ static void check_and_free(ReplayCheck check, SaulBytes expected, SaulBytes actu
     saul_bytes_free(actual);
 }
 
+static void check_router_description(SaulBundle *bundle, SaulBytes machine) {
+    SaulBytes description = saul_machine_describe(bundle, machine);
+    size_t world = read_schema_id(description, "\"world_type\":");
+    size_t owned = read_schema_id(description, "{\"name\":\"first_owned\",\"type\":");
+    size_t ttl = read_schema_id(description, "{\"name\":\"first_ttl\",\"type\":");
+    size_t topic = read_schema_id(description, "{\"name\":\"route\",\"arguments\":[{\"name\":\"topic\",\"type\":");
+
+    char expected[256];
+    snprintf(expected, sizeof(expected), "\"id\":%zu,\"kind\":\"record\",\"name\":\"ProviderQuotaRouterWorld\","
+        "\"parameters\":[],\"fields\":[{\"name\":\"first_owned\",\"type\":%zu}", world, owned);
+    assert(contains(description, expected));
+    snprintf(expected, sizeof(expected), "{\"id\":%zu,\"kind\":\"scalar\",\"name\":\"Bool\"}", owned);
+    assert(contains(description, expected));
+    snprintf(expected, sizeof(expected), "{\"id\":%zu,\"kind\":\"sum\",\"name\":\"Topic\"", topic);
+    assert(contains(description, expected));
+    snprintf(expected, sizeof(expected), "{\"id\":%zu,\"kind\":\"map\",\"key_type\":%zu,\"value_type\":", ttl, topic);
+    size_t ttl_value = read_schema_id(description, expected);
+    snprintf(expected, sizeof(expected), "{\"id\":%zu,\"kind\":\"scalar\",\"name\":\"Nat\","
+        "\"bounds\":{\"lower\":0,\"upper\":7}}", ttl_value);
+    assert(contains(description, expected));
+    snprintf(expected, sizeof(expected), "{\"name\":\"route\",\"arguments\":[{\"name\":\"topic\",\"type\":%zu}]}", topic);
+    expect_and_free(description, expected);
+}
+
 void saul_c_consumer_replay(SaulBytes laws, SaulBytes proof, const ReplayFixture *fixture, ReplayCheck check) {
     SaulBundle *bundle = saul_bundle_compile(input("ProviderQuotaRouter.laws.saul"), laws,
         input("ProviderQuotaRouter.proof.saul"), proof);
     assert(bundle);
     expect_and_free(saul_bundle_verify(bundle), "\"ok\":true");
+    check_router_description(bundle, fixture->machine);
     SaulCoverage *coverage = saul_coverage_start(bundle, fixture->machine);
     assert(coverage);
     check_and_free(check, fixture->expected_coverage, saul_coverage_report(coverage));
     saul_coverage_free(coverage);
     SaulReplay *replay = saul_replay_start(bundle, fixture->machine);
     assert(replay);
-    expect_and_free(saul_replay_begin_init(replay, fixture->init_args), "\"ok\":true");
+    expect_and_free(saul_replay_begin_init(replay, fixture->init_args), "\"state_fields\":[\"primary\",\"reverse\"]");
     check_and_free(check, fixture->expected_init_verdict, saul_replay_finish_init(replay, fixture->init_observation));
     for (size_t i = 0; i < fixture->step_count; ++i) {
         const ReplayStep *step = &fixture->steps[i];
