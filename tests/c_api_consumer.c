@@ -148,7 +148,69 @@ static void test_machine_description(void) {
     saul_bytes_free(second);
 }
 
+static void finite_choice_test(void) {
+    static const char laws[] =
+        "machine Router\n"
+        "  field account: Nat\n"
+        "  init()\n"
+        "  action route()\n"
+        "  action reuse()\n"
+        "end\n";
+    static const char proof[] =
+        "require \"LAWS\"\n"
+        "implement Router\n"
+        "  def init() : StepResult(Router)\n"
+        "    StepResult.accepted(Router.new(account: 0))\n"
+        "  end\n"
+        "  on route() do\n"
+        "    choose\n"
+        "      self.with(account: 1)\n"
+        "    or\n"
+        "      self.with(account: 2)\n"
+        "    or\n"
+        "      reject :busy\n"
+        "    end\n"
+        "  end\n"
+        "  on reuse() do\n"
+        "    self\n"
+        "  end\n"
+        "end\n";
+    static const char *observations[] = {
+        "{\"status\":\"accepted\",\"state\":{\"account\":1}}",
+        "{\"status\":\"accepted\",\"state\":{\"account\":2}}",
+        "{\"status\":\"rejected\",\"reason\":\"busy\",\"state\":{\"account\":0}}",
+        "{\"status\":\"accepted\",\"state\":{\"account\":3}}",
+    };
+    SaulBundle *bundle = saul_bundle_compile(input("LAWS"), input(laws), input("PROOF"), input(proof));
+    assert(bundle);
+    expect_and_free(saul_bundle_verify(bundle), "\"ok\":true");
+    for (size_t i = 0; i < sizeof(observations) / sizeof(*observations); ++i) {
+        SaulReplay *replay = saul_replay_start(bundle, input("Router"));
+        assert(replay);
+        expect_and_free(saul_replay_begin_init(replay, input("[]")), "\"ok\":true");
+        expect_and_free(saul_replay_finish_init(replay, input("{\"status\":\"accepted\",\"state\":{\"account\":0}}")),
+                        "\"kind\":\"matched\"");
+        expect_and_free(saul_replay_begin_action(replay, input("{\"name\":\"route\",\"args\":[]}")), "\"ok\":true");
+        SaulBytes verdict = saul_replay_finish_action(replay, input(observations[i]));
+        if (i < 3) {
+            expect_and_free(verdict, "\"kind\":\"matched\"");
+            expect_and_free(saul_replay_begin_action(replay, input("{\"name\":\"reuse\",\"args\":[]}")), "\"ok\":true");
+            const char *reused = i < 2 ? observations[i] : "{\"status\":\"accepted\",\"state\":{\"account\":0}}";
+            expect_and_free(saul_replay_finish_action(replay, input(reused)), "\"kind\":\"matched\"");
+        } else {
+            assert(contains(verdict, "\"kind\":\"field_mismatch\""));
+            assert(contains(verdict, "\"rejected_candidates\":[{\"alternatives\":[{\"source\":1"));
+            assert(contains(verdict, "},{\"alternatives\":[{\"source\":1"));
+            saul_bytes_free(verdict);
+            expect_and_free(saul_replay_begin_action(replay, input("{\"name\":\"reuse\",\"args\":[]}")), "ReplayTerminated");
+        }
+        saul_replay_free(replay);
+    }
+    saul_bundle_free(bundle);
+}
+
 void saul_c_consumer_test(void) {
+    finite_choice_test();
     test_machine_description();
     replay_account_test();
     static const char laws[] =

@@ -66,6 +66,9 @@ pub fn check(module: *const core.CoreModule, diagnostics: *diag.DiagnosticBag) E
                     if (value.* == .record) try context.bind(binder.name, value);
                 }
                 okay = try verifier.checkProof(body, goal_id, &context, &typing, law_index, proof_index);
+                if (!okay and context.choice_failure_span != null) {
+                    try verifier.failure(law_index, goal_id, proof_decl.span, &context, "choose alternative did not discharge its law");
+                }
             }
         } else {
             okay = false;
@@ -305,7 +308,7 @@ const Verifier = struct {
         for (context.facts.items) |fact| try hypotheses.append(self.allocator, try context.render(fact.formula));
         try self.diagnostics.append(.{
             .kind = .proof_failure,
-            .span = span,
+            .span = context.choice_failure_span orelse span,
             .message = message,
             .goal = goal_id,
             .failed_law = law_index,

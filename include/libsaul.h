@@ -78,7 +78,9 @@ SaulBytes saul_machine_generate_traces(
  * field_mismatch, reason_mismatch, or host_crash. A match has an empty path and
  * null expected and actual. A divergence, host crash, or matched rejected
  * initialization terminates the session. A matched rejected action preserves
- * the model state.
+ * the model state. A finite-choice divergence additionally provides
+ * rejected_candidates with each candidate's kind, field_path, and the source
+ * spans of the selected alternatives (source index and start/end byte offsets).
  *
  * Invalid calls return {"ok":false,"error":"..."} and preserve protocol state.
  * Input slices are borrowed only during the call. Free all reply buffers with

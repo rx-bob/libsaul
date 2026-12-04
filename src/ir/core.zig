@@ -71,6 +71,7 @@ pub const Expr = union(enum) {
     let_bind: struct { name: SymId, value: ExprId, body: ExprId },
     if_expr: struct { condition: PropId, then_expr: ExprId, else_expr: ExprId, is_guard: bool = false },
     match_expr: struct { value: ExprId, arms: []const MatchArm },
+    choose: []const ExprId,
 };
 pub const FieldValue = struct { name: SymId, value: ExprId };
 pub const Pattern = union(enum) { wildcard, bind: SymId, constructor: struct { name: SymId, fields: []const Pattern } };

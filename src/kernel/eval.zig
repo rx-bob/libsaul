@@ -24,6 +24,11 @@ pub const Branch = struct {
     outcome: usize,
 };
 
+pub const Choice = struct {
+    selected: usize,
+    alternatives: []const ir.ExprId,
+};
+
 pub const Evaluator = struct {
     module: *const ir.CoreModule,
     allocator: std.mem.Allocator,
@@ -31,6 +36,8 @@ pub const Evaluator = struct {
     depth: usize = 0,
     branches: ?*std.ArrayList(Branch) = null,
     declaration: ?ir.FnId = null,
+    choices: ?*std.ArrayList(Choice) = null,
+    decisions: []const usize = &.{},
 
     pub fn init(module: *const ir.CoreModule, allocator: std.mem.Allocator) Evaluator {
         return .{ .module = module, .allocator = allocator };
@@ -145,6 +152,17 @@ pub const Evaluator = struct {
                     } else return error.InvalidExpression;
                 }
                 break :blk .{ .record = fields };
+            },
+            .choose => |alternatives| blk: {
+                if (alternatives.len == 0) return error.InvalidExpression;
+                const selected = if (self.choices) |choices| select: {
+                    const offset = choices.items.len;
+                    const selected = if (offset < self.decisions.len) self.decisions[offset] else 0;
+                    if (selected >= alternatives.len) return error.InvalidArgument;
+                    try choices.append(self.allocator, .{ .selected = selected, .alternatives = alternatives });
+                    break :select selected;
+                } else 0;
+                break :blk self.expression(alternatives[selected], scope);
             },
             .match_expr => |node| blk: {
                 const subject = try self.expression(node.value, scope);

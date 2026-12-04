@@ -356,16 +356,33 @@ pub const Parser = struct {
             const expr = try self.parseExpression(0);
             return self.node(.let_stmt, self.join(name.span, self.ast.get(expr).span), name.lexeme, "", &.{expr});
         }
+        if (self.current.kind == .identifier and std.mem.eql(u8, self.current.lexeme, "choose") and
+            (self.lookahead.kind == .newline or self.lookahead.kind == .semicolon))
+        {
+            // Keep a bare identifier named choose usable at the end of a block.
+            var lexer = self.lexer;
+            var next = lexer.next();
+            while (next.kind == .newline or next.kind == .semicolon) next = lexer.next();
+            if (!contains(&.{ .kw_end, .kw_or, .kw_else, .kw_elsif, .kw_when, .eof }, next.kind)) {
+                const choice = try self.parseChoose();
+                return self.node(.expr_stmt, self.ast.get(choice).span, "", "", &.{choice});
+            }
+        }
+
         const expr = try self.parseExpression(0);
         return self.node(.expr_stmt, self.ast.get(expr).span, "", "", &.{expr});
     }
 
-    fn parseExpression(self: *Parser, min_prec: u8) anyerror!NodeId {
+    fn enterExpression(self: *Parser) !void {
         if (self.expression_depth >= max_expression_depth) {
             try self.errorAt(self.current.span, "expression nesting exceeds parser limit");
             return error.ExpressionNestingTooDeep;
         }
         self.expression_depth += 1;
+    }
+
+    fn parseExpression(self: *Parser, min_prec: u8) anyerror!NodeId {
+        try self.enterExpression();
         defer self.expression_depth -= 1;
         var lhs = try self.parsePrefix();
         while (true) {
@@ -497,6 +514,24 @@ pub const Parser = struct {
         }
         const end = if (self.current.kind == .kw_end) self.advance() else self.current;
         return self.node(.if_expr, self.join(start.span, end.span), "", "", kids.items);
+    }
+
+    fn parseChoose(self: *Parser) anyerror!NodeId {
+        try self.enterExpression();
+        defer self.expression_depth -= 1;
+        const start = self.advance();
+        var alternatives: std.ArrayListUnmanaged(NodeId) = .empty;
+        try alternatives.append(self.allocator, try self.parseBlock(&.{ .kw_or, .kw_end }));
+        while (self.current.kind == .kw_or) {
+            _ = self.advance();
+            try alternatives.append(self.allocator, try self.parseBlock(&.{ .kw_or, .kw_end }));
+        }
+        const end = try self.expect(.kw_end, "expected 'end' after choose alternatives");
+        if (alternatives.items.len < 2) try self.errorAt(start.span, "choose requires at least two alternatives");
+        for (alternatives.items) |alternative| if (self.ast.childIds(alternative).len == 0) {
+            try self.errorAt(self.ast.get(alternative).span, "empty choose alternative");
+        };
+        return self.node(.choose_expr, self.join(start.span, end.span), "", "", alternatives.items);
     }
 
     fn parseCase(self: *Parser) !NodeId {

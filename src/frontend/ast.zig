@@ -44,6 +44,7 @@ pub const Kind = enum {
     elsif_arm,
     else_arm,
     case_expr,
+    choose_expr,
     forall_expr,
     match_arm,
     pattern,

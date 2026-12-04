@@ -187,6 +187,7 @@ const Checker = struct {
                 try self.scanExpr(from, conditional.then_expr, locals, parameter_count);
                 try self.scanExpr(from, conditional.else_expr, locals, parameter_count);
             },
+            .choose => |alternatives| for (alternatives) |alternative| try self.scanExpr(from, alternative, locals, parameter_count),
             .match_expr => |match| {
                 try self.scanExpr(from, match.value, locals, parameter_count);
                 const source_origin = self.originOf(match.value, locals);

@@ -343,6 +343,7 @@ pub const Desugarer = struct {
                 continue;
             };
             var branch_context = ExprContext.init(self, machine.name);
+            branch_context.allow_choice = self.role == .proof;
             try branch_context.bindings.append(self.module.allocator(), .{ .name = try self.module.intern("self"), .ty = machine.state });
             const params = self.ast.childIds(member_id);
             const handler_body = params[params.len - 1];
@@ -661,6 +662,7 @@ pub const Desugarer = struct {
 };
 
 const ExprContext = struct {
+    allow_choice: bool = false,
     lowerer: *Desugarer,
     machine_name: ?[]const u8,
     bindings: std.ArrayListUnmanaged(core.Param) = .empty,
@@ -719,8 +721,9 @@ const ExprContext = struct {
             .method_call => return self.lowerMethodCall(id, expected),
             .record_new => return self.lowerRecordNew(id),
             .record_with => return self.lowerRecordWith(id),
-            .if_expr => return self.lowerIf(id, expected),
-            .case_expr => return self.lowerCase(id, expected),
+            .if_expr => return self.lowerIf(id, expected, false),
+            .case_expr => return self.lowerCase(id, expected, false),
+            .choose_expr => return self.invalidChoice(node.span),
             else => {
                 try l.report(node.span, .syntax, "expression form is not supported in this context");
                 return module.addExpressionWithSpan(.{ .boolean = false }, node.span);
@@ -912,12 +915,12 @@ const ExprContext = struct {
         return l.module.addExpressionWithSpan(.{ .record_with = .{ .base = base, .fields = try fields.toOwnedSlice(l.module.allocator()) } }, node.span);
     }
 
-    fn lowerIf(self: *ExprContext, id: NodeId, expected: ?core.TypeId) anyerror!core.ExprId {
+    fn lowerIf(self: *ExprContext, id: NodeId, expected: ?core.TypeId, wrap_accepted: bool) anyerror!core.ExprId {
         const l = self.lowerer;
         const node = l.ast.get(id);
         const kids = l.ast.childIds(id);
         const condition = try self.lowerProp(kids[0]);
-        const then_expr = try self.lowerBlock(kids[1], false, expected);
+        const then_expr = try self.lowerBlock(kids[1], wrap_accepted, expected);
         var else_expr = try l.module.addExpression(.{ .boolean = false });
         var remaining = kids.len;
         while (remaining > 2) {
@@ -925,17 +928,17 @@ const ExprContext = struct {
             const arm_id = kids[remaining];
             const arm = l.ast.get(arm_id);
             if (arm.kind == .else_arm) {
-                else_expr = try self.lowerBlock(l.ast.child(arm_id, 0).?, false, expected);
+                else_expr = try self.lowerBlock(l.ast.child(arm_id, 0).?, wrap_accepted, expected);
             } else if (arm.kind == .elsif_arm) {
                 const nested_cond = try self.lowerProp(l.ast.child(arm_id, 0).?);
-                const nested_then = try self.lowerBlock(l.ast.child(arm_id, 1).?, false, expected);
+                const nested_then = try self.lowerBlock(l.ast.child(arm_id, 1).?, wrap_accepted, expected);
                 else_expr = try l.module.addExpressionWithSpan(.{ .if_expr = .{ .condition = nested_cond, .then_expr = nested_then, .else_expr = else_expr } }, arm.span);
             }
         }
         return l.module.addExpressionWithSpan(.{ .if_expr = .{ .condition = condition, .then_expr = then_expr, .else_expr = else_expr } }, node.span);
     }
 
-    fn lowerCase(self: *ExprContext, id: NodeId, expected: ?core.TypeId) anyerror!core.ExprId {
+    fn lowerCase(self: *ExprContext, id: NodeId, expected: ?core.TypeId, wrap_accepted: bool) anyerror!core.ExprId {
         const l = self.lowerer;
         const node = l.ast.get(id);
         const subject_id = l.ast.child(id, 0).?;
@@ -945,13 +948,13 @@ const ExprContext = struct {
         for (l.ast.childIds(id)[1..]) |arm_id| {
             const arm = l.ast.get(arm_id);
             if (arm.kind == .else_arm) {
-                const body = try self.lowerBlock(l.ast.child(arm_id, 0).?, false, expected);
+                const body = try self.lowerBlock(l.ast.child(arm_id, 0).?, wrap_accepted, expected);
                 try arms.append(l.module.allocator(), .{ .pattern = .wildcard, .value = body, .span = arm.span });
             } else if (arm.kind == .match_arm) {
                 const pattern_id = l.ast.child(arm_id, 0).?;
                 const body_id = l.ast.child(arm_id, 1).?;
                 const pattern = try self.lowerPattern(pattern_id, subject_type);
-                const body = try self.lowerBlock(body_id, false, expected);
+                const body = try self.lowerBlock(body_id, wrap_accepted, expected);
                 try arms.append(l.module.allocator(), .{ .pattern = pattern, .value = body, .span = arm.span });
             }
         }
@@ -1030,6 +1033,28 @@ const ExprContext = struct {
         return self.lowerBlockAt(id, 0, wrap_accepted, expected);
     }
 
+    fn rejectDiscardedChoices(self: *ExprContext, id: NodeId) anyerror!void {
+        const node = self.lowerer.ast.get(id);
+        if (node.kind == .choose_expr) {
+            _ = try self.invalidChoice(node.span);
+            return;
+        }
+        for (self.lowerer.ast.childIds(id)) |child| try self.rejectDiscardedChoices(child);
+    }
+
+    fn invalidChoice(self: *ExprContext, span: @import("../ir/span.zig").Span) anyerror!core.ExprId {
+        try self.lowerer.report(span, .type_error, "choose is only allowed in a proof action's transition result");
+        return self.lowerer.module.addExpressionWithSpan(.{ .boolean = false }, span);
+    }
+
+    fn lowerChoice(self: *ExprContext, id: NodeId, expected: ?core.TypeId) anyerror!core.ExprId {
+        const l = self.lowerer;
+        const alternatives = l.ast.childIds(id);
+        const branches = try l.module.allocator().alloc(core.ExprId, alternatives.len);
+        for (alternatives, branches) |alternative, *branch| branch.* = try self.lowerBlock(alternative, true, expected);
+        return l.module.addExpressionWithSpan(.{ .choose = branches }, l.ast.get(id).span);
+    }
+
     fn lowerBlockAt(self: *ExprContext, id: NodeId, index: usize, wrap_accepted: bool, expected: ?core.TypeId) anyerror!core.ExprId {
         const l = self.lowerer;
         const statements = l.ast.childIds(id);
@@ -1044,6 +1069,7 @@ const ExprContext = struct {
             return l.module.addExpressionWithSpan(.{ .if_expr = .{ .condition = condition, .then_expr = success, .else_expr = rejected, .is_guard = true } }, stmt.span);
         }
         if (stmt.kind == .reject_stmt) {
+            for (statements[index + 1 ..]) |discarded| try self.rejectDiscardedChoices(discarded);
             const reason = try self.lowerExpr(l.ast.child(stmt_id, 0).?, null);
             return l.module.addExpressionWithSpan(.{ .constructor = .{ .name = try l.module.intern("StepResult.rejected"), .args = try l.module.allocator().dupe(core.ExprId, &.{reason}) } }, stmt.span);
         }
@@ -1057,8 +1083,18 @@ const ExprContext = struct {
             return l.module.addExpressionWithSpan(.{ .let_bind = .{ .name = name, .value = value, .body = body } }, stmt.span);
         }
         if (stmt.kind == .expr_stmt) {
-            if (index + 1 < statements.len) return self.lowerBlockAt(id, index + 1, wrap_accepted, expected);
             const value_id = l.ast.child(stmt_id, 0).?;
+            const value_kind = l.ast.get(value_id).kind;
+            if (index + 1 < statements.len) {
+                try self.rejectDiscardedChoices(value_id);
+                return self.lowerBlockAt(id, index + 1, wrap_accepted, expected);
+            }
+            if (wrap_accepted) switch (value_kind) {
+                .choose_expr => if (self.allow_choice) return self.lowerChoice(value_id, expected),
+                .if_expr => return self.lowerIf(value_id, expected, true),
+                .case_expr => return self.lowerCase(value_id, expected, true),
+                else => {},
+            };
             const value = try self.lowerExpr(value_id, expected);
             if (wrap_accepted and !isStepResultExpr(l.ast, value_id)) {
                 return l.module.addExpressionWithSpan(.{ .constructor = .{ .name = try l.module.intern("StepResult.accepted"), .args = try l.module.allocator().dupe(core.ExprId, &.{value}) } }, stmt.span);

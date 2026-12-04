@@ -263,3 +263,154 @@ test "projection simplifies a field shared by conditional record branches" {
     defer bundle.deinit();
     try verify(&bundle, true);
 }
+
+test "finite transition choice must establish the invariant and law for every alternative" {
+    const laws =
+        \\machine Gauge
+        \\  field value: Nat
+        \\  init()
+        \\  action pick()
+        \\  invariant :positive do |state: Gauge|
+        \\    state.value > 0
+        \\  end
+        \\end
+        \\law :picking_accepts do |state: Gauge|
+        \\  case state.pick()
+        \\  when StepResult.accepted(next) then true
+        \\  when StepResult.rejected(reason) then false
+        \\  end
+        \\end
+    ;
+    const prefix =
+        \\require "LAWS"
+        \\implement Gauge
+        \\  def init() : StepResult(Gauge)
+        \\    StepResult.accepted(Gauge.new(value: 1))
+        \\  end
+        \\  on pick() do
+        \\    if self.value > 0 then
+        \\      choose
+        \\        self.with(value: 1)
+        \\      or
+        \\
+    ;
+    const suffix =
+        \\      end
+        \\    else
+        \\      self.with(value: 1)
+        \\    end
+        \\  end
+        \\end
+        \\proof :positive do
+        \\  init do
+        \\    qed
+        \\  end
+        \\  step do |state, act, ih|
+        \\    case act
+        \\    when GaugeAction.pick
+        \\      qed
+        \\    end
+        \\  end
+        \\end
+        \\proof :picking_accepts do |state|
+        \\  qed
+        \\end
+    ;
+    // Distinct transition calls choosing from the same input are independent.
+    // Agreement is only guaranteed if a single evaluated result is reused.
+    const law_start = std.mem.indexOf(u8, laws, "law :picking_accepts").?;
+    const equality_laws = try std.fmt.allocPrint(testing.allocator, "{s}{s}", .{
+        laws[0..law_start],
+        "law :picking_accepts do |state: Gauge|\n  state.pick() == state.pick()\nend\n",
+    });
+    defer testing.allocator.free(equality_laws);
+    const two_outcomes = prefix ++ "        self.with(value: 2)\n" ++ suffix;
+    var equality_bundle = try Bundle.compile(testing.allocator, "LAWS", equality_laws, "PROOF", two_outcomes);
+    defer equality_bundle.deinit();
+    try verify(&equality_bundle, false);
+
+    for ([_]struct { alternative: []const u8, valid: bool, law: ?[]const u8 }{
+        .{ .alternative = "self.with(value: 2)", .valid = true, .law = null },
+        .{ .alternative = "self.with(value: 0)", .valid = false, .law = "positive" },
+        .{ .alternative = "reject :wrong", .valid = false, .law = "picking_accepts" },
+        .{ .alternative = "true", .valid = false, .law = null },
+    }) |case| {
+        const proof = try std.fmt.allocPrint(testing.allocator, "{s}        {s}\n{s}", .{ prefix, case.alternative, suffix });
+        defer testing.allocator.free(proof);
+        var bundle = try Bundle.compile(testing.allocator, "LAWS", laws, "PROOF", proof);
+        defer bundle.deinit();
+        try verify(&bundle, case.valid);
+        if (case.valid) continue;
+
+        var found = false;
+        for (bundle.diagnostics.slice()) |entry| {
+            const span = entry.span orelse continue;
+            if (@backingInt(span.source) != 1 or !std.mem.startsWith(u8, proof[span.start..], case.alternative)) continue;
+            if (case.law) |name| {
+                const law = bundle.module.laws.items[entry.failed_law orelse continue];
+                try testing.expectEqualStrings(name, bundle.module.interner.get(law.name));
+            } else {
+                try testing.expectEqual(.type_error, entry.kind);
+            }
+            found = true;
+        }
+        try testing.expect(found);
+    }
+}
+
+test "discarded non-final expressions still reject misplaced choices" {
+    const source =
+        \\def invalid_choice() : Nat
+        \\  if true then
+        \\    choose
+        \\      1
+        \\    or
+        \\      2
+        \\    end
+        \\  else
+        \\    0
+        \\  end
+        \\  1
+        \\end
+    ;
+    var bundle = try Bundle.compileSingle(testing.allocator, "invalid-choice.saul", source);
+    defer bundle.deinit();
+    try verify(&bundle, false);
+    const diagnostic = bundle.diagnostics.slice()[0];
+    try testing.expectEqual(.type_error, diagnostic.kind);
+    try testing.expect(std.mem.startsWith(u8, source[diagnostic.span.?.start..], "choose"));
+}
+
+test "unreachable statements still reject misplaced choices" {
+    const source =
+        \\record Box
+        \\  field value: Nat
+        \\end
+        \\def invalid() : StepResult(Box)
+        \\  reject :busy
+        \\  choose
+        \\    StepResult.accepted(Box.new(value: 1))
+        \\  or
+        \\    StepResult.accepted(Box.new(value: 2))
+        \\  end
+        \\end
+    ;
+    var bundle = try Bundle.compileSingle(testing.allocator, "unreachable-choice.saul", source);
+    defer bundle.deinit();
+    try verify(&bundle, false);
+    const diagnostic = bundle.diagnostics.slice()[0];
+    try testing.expectEqual(.type_error, diagnostic.kind);
+    try testing.expect(std.mem.startsWith(u8, source[diagnostic.span.?.start..], "choose"));
+}
+
+test "choose remains an ordinary identifier inside expressions" {
+    const source =
+        \\def pass_through(choose: Nat) : Nat
+        \\  selected = choose
+        \\  selected
+        \\end
+    ;
+    var bundle = try Bundle.compileSingle(testing.allocator, "choose-identifier.saul", source);
+    defer bundle.deinit();
+    try verify(&bundle, true);
+}

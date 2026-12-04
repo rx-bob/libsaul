@@ -18,6 +18,9 @@ const Pending = struct {
     action: ?ir.SymId,
     expected: codec.Outcome,
     branches: []const eval.Branch,
+    choices: []const eval.Choice,
+    action_value: ?Value,
+    fuel: usize,
 };
 
 pub const Session = struct {
@@ -83,6 +86,9 @@ pub const Session = struct {
         const json = try codec.parse(scratch, input);
         var evaluator = eval.Evaluator.init(self.module, scratch);
         var branches: std.ArrayList(eval.Branch) = .empty;
+        var choices: std.ArrayList(eval.Choice) = .empty;
+        var action_value: ?Value = null;
+        if (operation == .action) evaluator.choices = &choices;
         if (operation == .action and self.coverage_run != null and self.purpose == .normal) evaluator.branches = &branches;
         var action_name: ?ir.SymId = null;
         const result = switch (operation) {
@@ -90,6 +96,7 @@ pub const Session = struct {
             .action => result: {
                 const action = try codec.decodeAction(self.module, scratch, self.machine, json);
                 action_name = action.variant.name;
+                action_value = action;
                 // Evaluation can reuse values from the input state. Copy that state
                 // into the pending arena so the old arena can be released at commit.
                 const state = try self.state.?.clone(&memory);
@@ -102,6 +109,9 @@ pub const Session = struct {
             .action = action_name,
             .expected = try codec.outcome(self.module, result),
             .branches = branches.items,
+            .choices = choices.items,
+            .action_value = action_value,
+            .fuel = evaluator.fuel,
         };
     }
 
@@ -119,21 +129,71 @@ pub const Session = struct {
         const name = if (pending.action) |id| codec.shortName(self.module.interner.get(id)) else "init";
         var verdict: Verdict = .{ .action = name };
         try verdict.compare(self.module, scratch, pending.expected, observation, self.state);
+        var selected = pending.expected;
+        var branches = pending.branches;
+        var alternate_memory = Arena.init(self.allocator);
+        defer alternate_memory.deinit();
+        var alternate_selected = false;
+
+        if (verdict.kind != .matched and verdict.kind != .host_crash and pending.choices.len != 0) {
+            var choices = pending.choices;
+            var fuel = pending.fuel;
+            var rejected: std.ArrayList(RejectedCandidate) = .empty;
+            try rejected.append(scratch, try candidateEvidence(scratch, choices, verdict));
+            while (try nextDecisions(scratch, choices)) |decisions| {
+                var history: std.ArrayList(eval.Choice) = .empty;
+                var journal: std.ArrayList(eval.Branch) = .empty;
+                var evaluator = eval.Evaluator.init(self.module, scratch);
+                evaluator.fuel = fuel;
+                evaluator.choices = &history;
+                evaluator.decisions = decisions;
+                if (self.coverage_run != null and self.purpose == .normal) evaluator.branches = &journal;
+                const candidate = try codec.outcome(self.module, try evaluator.call(
+                    self.machine.step_fn,
+                    &.{ self.state.?, pending.action_value.? },
+                ));
+                fuel = evaluator.fuel;
+
+                var alternate: Verdict = .{ .action = name };
+                try alternate.compare(self.module, scratch, candidate, observation, self.state);
+                if (alternate.kind == .matched) {
+                    selected = switch (candidate) {
+                        .accepted => |value| .{ .accepted = try value.clone(&alternate_memory) },
+                        .rejected => candidate,
+                    };
+                    verdict = alternate;
+                    branches = journal.items;
+                    alternate_selected = true;
+                    break;
+                }
+                choices = history.items;
+                try rejected.append(scratch, try candidateEvidence(scratch, choices, alternate));
+            }
+            if (!alternate_selected) {
+                verdict.rejected_candidates = rejected.items;
+                branches = &.{};
+            }
+        }
         const bytes = try verdict.encode(self.module, self.allocator);
         errdefer self.allocator.free(bytes);
         if (self.purpose == .normal) {
             if (self.coverage_run) |run| {
-                if (pending.action) |action| try run.observe(action, pending.branches, observation);
+                if (pending.action) |action| try run.observe(action, branches, observation);
             }
         }
 
         if (verdict.kind != .matched) {
             self.terminated = true;
-        } else switch (pending.expected) {
+        } else switch (selected) {
             .accepted => |state| {
                 self.state_memory.deinit();
-                self.state_memory = pending.memory;
-                pending.memory = Arena.init(self.allocator);
+                if (alternate_selected) {
+                    self.state_memory = alternate_memory;
+                    alternate_memory = Arena.init(self.allocator);
+                } else {
+                    self.state_memory = pending.memory;
+                    pending.memory = Arena.init(self.allocator);
+                }
                 self.state = state;
             },
             .rejected => self.terminated = operation == .init,
@@ -149,6 +209,36 @@ pub const Session = struct {
 };
 
 const PathPart = union(enum) { field: []const u8, index: usize };
+// A lexicographic prefix omits later choices; their first alternatives are
+// selected on the next evaluation. Conditional branches can have different
+// numbers of reachable choice sites.
+fn nextDecisions(allocator: Allocator, path: []const eval.Choice) Error!?[]const usize {
+    var len = path.len;
+    while (len != 0) {
+        const last = path[len - 1];
+        if (last.selected + 1 < last.alternatives.len) {
+            const prefix = try allocator.alloc(usize, len);
+            for (path[0..len], prefix) |choice, *selected| selected.* = choice.selected;
+            prefix[len - 1] += 1;
+            return prefix;
+        }
+        len -= 1;
+    }
+    return null;
+}
+
+const RejectedCandidate = struct {
+    alternatives: []const ir.ExprId,
+    kind: []const u8,
+    path: []const PathPart,
+};
+
+fn candidateEvidence(allocator: Allocator, path: []const eval.Choice, verdict: Verdict) Error!RejectedCandidate {
+    const alternatives = try allocator.alloc(ir.ExprId, path.len);
+    for (path, alternatives) |choice, *alternative| alternative.* = choice.alternatives[choice.selected];
+    return .{ .alternatives = alternatives, .kind = @tagName(verdict.kind), .path = verdict.path.items };
+}
+
 const Evidence = union(enum) { none, text: []const u8, value: Value };
 
 const Verdict = struct {
@@ -157,6 +247,7 @@ const Verdict = struct {
     path: std.ArrayList(PathPart) = .empty,
     expected: Evidence = .none,
     actual: Evidence = .none,
+    rejected_candidates: []const RejectedCandidate = &.{},
 
     fn compare(self: *Verdict, module: *const ir.CoreModule, scratch: Allocator, expected: codec.Outcome, actual: codec.Observation, pre_state: ?Value) Error!void {
         if (actual == .host_crash) {
@@ -229,20 +320,47 @@ const Verdict = struct {
         try json.objectField("action");
         try json.write(self.action);
         try json.objectField("field_path");
-        try json.beginArray();
-        for (self.path.items) |part| switch (part) {
-            .field => |field| try json.write(field),
-            .index => |index| try json.write(index),
-        };
-        try json.endArray();
+        try writePath(&json, self.path.items);
         try json.objectField("expected");
         try writeEvidence(&json, module, allocator, self.expected);
         try json.objectField("actual");
         try writeEvidence(&json, module, allocator, self.actual);
+        if (self.rejected_candidates.len != 0) {
+            try json.objectField("rejected_candidates");
+            try json.beginArray();
+            for (self.rejected_candidates) |candidate| {
+                try json.beginObject();
+                try json.objectField("alternatives");
+                try json.beginArray();
+                for (candidate.alternatives) |id| {
+                    if (module.expression_spans.items[@backingInt(id)]) |span| {
+                        try json.write(.{ .source = @backingInt(span.source), .start = span.start, .end = span.end });
+                    } else {
+                        try json.write(null);
+                    }
+                }
+                try json.endArray();
+                try json.objectField("kind");
+                try json.write(candidate.kind);
+                try json.objectField("field_path");
+                try writePath(&json, candidate.path);
+                try json.endObject();
+            }
+            try json.endArray();
+        }
         try json.endObject();
         return output.toOwnedSlice();
     }
 };
+
+fn writePath(json: *std.json.Stringify, path: []const PathPart) Error!void {
+    try json.beginArray();
+    for (path) |part| switch (part) {
+        .field => |field| try json.write(field),
+        .index => |index| try json.write(index),
+    };
+    try json.endArray();
+}
 
 fn writeEvidence(json: *std.json.Stringify, module: *const ir.CoreModule, allocator: Allocator, evidence: Evidence) Error!void {
     switch (evidence) {

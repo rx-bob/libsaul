@@ -1,6 +1,8 @@
 const std = @import("std");
 const core = @import("../ir/core.zig");
 
+const Span = @import("../ir/span.zig").Span;
+
 pub const Verdict = enum { proved, refuted, unknown };
 pub const TermField = struct { name: core.SymId, value: *Term };
 pub const Term = union(enum) {
@@ -15,6 +17,7 @@ pub const Term = union(enum) {
     call: struct { name: core.SymId, args: []*Term },
     conditional: struct { condition: *Formula, yes: *Term, no: *Term },
     opaque_expr: core.ExprId,
+    choice_selector: struct { id: usize, first: ?Span, remaining: ?Span },
 };
 pub const Formula = union(enum) {
     truth: bool,
@@ -35,6 +38,8 @@ pub const Context = struct {
     facts: std.ArrayList(Fact) = .empty,
     fuel: usize = 20_000,
     proof_budget: usize = 4_096,
+    next_choice_selector: usize = 0,
+    choice_failure_span: ?Span = null,
 
     pub fn init(module: *const core.CoreModule, allocator: std.mem.Allocator) Context {
         return .{ .module = module, .allocator = allocator };
@@ -232,11 +237,30 @@ pub const Context = struct {
                 }
                 return self.allocTerm(.{ .call = .{ .name = signature.name, .args = args } });
             },
+            .choose => |alternatives| return self.normalizeChoice(alternatives, calls, depth + 1),
             .match_expr => |node| {
                 const subject = try self.normalizeExpr(node.value, calls, depth + 1);
                 return self.normalizeMatch(subject, node.arms, id, calls, depth + 1);
             },
         }
+    }
+
+    fn normalizeChoice(self: *Context, alternatives: []const core.ExprId, calls: *std.ArrayList(core.FnId), depth: usize) std.mem.Allocator.Error!*Term {
+        if (alternatives.len == 1) return self.normalizeExpr(alternatives[0], calls, depth);
+        const middle = alternatives.len / 2;
+        // Every inlining creates independent selectors. Repeated references
+        // to a bound term share the result of that single invocation.
+        const selector = try self.allocTerm(.{ .choice_selector = .{
+            .id = self.next_choice_selector,
+            .first = self.module.expression_spans.items[@backingInt(alternatives[0])],
+            .remaining = self.module.expression_spans.items[@backingInt(alternatives[middle])],
+        } });
+        self.next_choice_selector += 1;
+        return self.allocTerm(.{ .conditional = .{
+            .condition = try self.allocFormula(.{ .atom = selector }),
+            .yes = try self.normalizeChoice(alternatives[0..middle], calls, depth + 1),
+            .no = try self.normalizeChoice(alternatives[middle..], calls, depth + 1),
+        } });
     }
 
     fn normalizeMatch(self: *Context, subject: *Term, arms: []const core.MatchArm, original: core.ExprId, calls: *std.ArrayList(core.FnId), depth: usize) std.mem.Allocator.Error!*Term {
@@ -547,6 +571,10 @@ pub const Context = struct {
                 const no = try self.proveFormula(formula, split_depth + 1, depth + 1);
                 self.facts.shrinkRetainingCapacity(old_len);
                 if (yes == .proved and no == .proved) return .proved;
+                if (condition.* == .atom and condition.atom.* == .choice_selector and self.choice_failure_span == null) {
+                    const choice = condition.atom.choice_selector;
+                    self.choice_failure_span = if (yes != .proved) choice.first else choice.remaining;
+                }
                 if (yes == .refuted and no == .refuted) return .refuted;
             }
         }
@@ -731,6 +759,7 @@ fn renderTerm(module: *const core.CoreModule, allocator: std.mem.Allocator, out:
             try appendText(allocator, out, " else ");
             try renderTerm(module, allocator, out, node.no.*, depth + 1);
         },
+        .choice_selector => |choice| try appendFmt(allocator, out, "choose#{d}", .{choice.id}),
         .opaque_expr => |id| try appendFmt(allocator, out, "<opaque#{d}>", .{@intFromEnum(id)}),
     }
 }
@@ -814,6 +843,7 @@ fn termEql(a: Term, b: Term) bool {
         .conditional => |cond| formulaEql(cond.condition.*, b.conditional.condition.*) and termEql(cond.yes.*, b.conditional.yes.*) and termEql(cond.no.*, b.conditional.no.*),
         // Unsupported expressions may capture different symbolic substitutions
         // while sharing one source node. Never use source ID equality as proof.
+        .choice_selector => |choice| choice.id == b.choice_selector.id,
         .opaque_expr => false,
     };
 }

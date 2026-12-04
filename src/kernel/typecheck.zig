@@ -154,6 +154,14 @@ const Checker = struct {
                 if (!self.sameType(then_type, else_type)) try self.typeMismatch(span, then_type, else_type, "if branches");
                 break :blk then_type;
             },
+            .choose => |alternatives| blk: {
+                var result = expected;
+                for (alternatives) |alternative| {
+                    const actual = try self.infer(alternative, locals, type_parameter_count, result);
+                    if (result == null) result = actual;
+                }
+                break :blk result;
+            },
             .match_expr => |match| try self.inferMatch(match.value, match.arms, locals, type_parameter_count, expected, span),
         };
         if (actual) |ty| if (expected) |expected_type| if (!self.sameType(ty, expected_type)) {
