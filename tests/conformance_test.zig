@@ -1,0 +1,261 @@
+const std = @import("std");
+const saul = @import("libsaul");
+const testing = std.testing;
+const Bundle = saul.frontend.bundle.Bundle;
+const codec = saul.conformance.json_codec;
+const generator = saul.conformance.generator;
+const ShrinkSession = saul.conformance.shrinker.ShrinkSession;
+
+const laws =
+    \\machine Account
+    \\  field balance: Nat
+    \\  field min_balance: Nat
+    \\  field frozen: Bool
+    \\  init(initial: Nat, min: Nat)
+    \\  action deposit(amount: Nat)
+    \\  action withdraw(amount: Nat)
+    \\  action freeze()
+    \\end
+    \\
+;
+const proof =
+    \\require "LAWS"
+    \\implement Account
+    \\  def init(initial: Nat, min: Nat) : StepResult(Account)
+    \\    guard initial >= min, :below_minimum
+    \\    StepResult.accepted(Account.new(balance: initial, min_balance: min, frozen: false))
+    \\  end
+    \\  on deposit(amount: Nat) do
+    \\    guard not self.frozen, :account_frozen
+    \\    guard amount > 0, :zero_deposit
+    \\    self.with(balance: self.balance + amount)
+    \\  end
+    \\  on withdraw(amount: Nat) do
+    \\    guard not self.frozen, :account_frozen
+    \\    guard self.balance >= self.min_balance + amount, :insufficient_funds
+    \\    self.with(balance: self.balance - amount)
+    \\  end
+    \\  on freeze() do
+    \\    self.with(frozen: true)
+    \\  end
+    \\end
+    \\
+;
+
+test "seeded trace batches cover exact withdrawal and off-by-one guard edges" {
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", laws, "PROOF", proof);
+    defer bundle.deinit();
+    try expectCompiled(&bundle);
+    var first: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer first.deinit();
+    var second: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer second.deinit();
+    try generator.generateTraces(&bundle.module, testing.allocator, "Account", 42, 50, 25, &first.writer);
+    try generator.generateTraces(&bundle.module, testing.allocator, "Account", 42, 50, 25, &second.writer);
+    try testing.expectEqualStrings(first.written(), second.written());
+
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const batch = try codec.parse(scratch.allocator(), first.written());
+    var accepted_init: usize = 0;
+    var exact = false;
+    var over = false;
+    var accepted_deposit = false;
+    var accepted_freeze = false;
+    var zero_deposit = false;
+    var frozen_rejection = false;
+    for ((try codec.field(batch, "traces")).array.items) |trace| {
+        const init = try codec.field(trace, "init_result");
+        if (!(try status(init, "accepted"))) continue;
+        accepted_init += 1;
+        var state = try codec.field(init, "state");
+        for ((try codec.field(trace, "steps")).array.items) |step| {
+            const action = try codec.field(step, "action");
+            const expected = try codec.field(step, "expected");
+            const accepted = try status(expected, "accepted");
+            const action_name = (try codec.field(action, "name")).string;
+            const frozen = (try codec.field(state, "frozen")).bool;
+            if (std.mem.eql(u8, action_name, "deposit")) {
+                if (accepted) accepted_deposit = true else if (frozen and
+                    std.mem.eql(u8, (try codec.field(expected, "reason")).string, "account_frozen")) frozen_rejection = true;
+                if (!accepted and std.mem.eql(u8, (try codec.field(expected, "reason")).string, "zero_deposit")) zero_deposit = true;
+            }
+            if (std.mem.eql(u8, action_name, "freeze") and accepted) accepted_freeze = true;
+            if (std.mem.eql(u8, action_name, "withdraw")) {
+                if (frozen and !accepted and std.mem.eql(u8, (try codec.field(expected, "reason")).string, "account_frozen")) frozen_rejection = true;
+                const balance = try nat(try codec.field(state, "balance"));
+                const min = try nat(try codec.field(state, "min_balance"));
+                const args = (try codec.field(action, "args")).array.items;
+                const amount = try nat(args[0]);
+                if (accepted and balance >= min and amount == balance - min) exact = true;
+                if (!accepted and balance >= min and amount == balance - min + 1 and
+                    std.mem.eql(u8, (try codec.field(expected, "reason")).string, "insufficient_funds")) over = true;
+            }
+            if (accepted) state = try codec.field(expected, "state");
+        }
+    }
+    try testing.expect(accepted_init >= 40);
+    try testing.expect(exact and over);
+    try testing.expect(accepted_deposit and accepted_freeze);
+    try testing.expect(zero_deposit and frozen_rejection);
+}
+
+test "canonical JSON round trips nested ADTs, symbols, and i64 boundaries" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    var module = try saul.ir.core.CoreModule.init(testing.allocator);
+    defer module.deinit();
+    const allocator = memory.allocator();
+    const result_decl = findTypeDecl(&module, "Result").?;
+    const result_ty = try module.addType(.{
+        .name = try module.intern("Result"),
+        .kind = .application,
+        .decl = result_decl,
+        .type_args = try allocator.dupe(saul.ir.core.TypeId, &.{builtin(&module, .nat).?, builtin(&module, .symbol).?}),
+    });
+    const option_decl = findTypeDecl(&module, "Option").?;
+    const list_decl = findTypeDecl(&module, "List").?;
+    const option_ty = try module.addType(.{
+        .name = try module.intern("Option"),
+        .kind = .application,
+        .decl = option_decl,
+        .type_args = try allocator.dupe(saul.ir.core.TypeId, &.{result_ty}),
+    });
+    const list_ty = try module.addType(.{
+        .name = try module.intern("List"),
+        .kind = .application,
+        .decl = list_decl,
+        .type_args = try allocator.dupe(saul.ir.core.TypeId, &.{option_ty}),
+    });
+    const tag = try module.intern("odd\"symbol\n");
+    const tag_value = codec.Value{ .symbol = tag };
+    const error_value = codec.Value{ .variant = .{ .name = try module.intern("err"), .args = try allocator.dupe(codec.Value, &.{tag_value}) } };
+    const some_value = codec.Value{ .variant = .{ .name = try module.intern("some"), .args = try allocator.dupe(codec.Value, &.{error_value}) } };
+    const nil_value = codec.Value{ .variant = .{ .name = try module.intern("nil"), .args = &.{} } };
+    const nested = codec.Value{ .variant = .{ .name = try module.intern("cons"), .args = try allocator.dupe(codec.Value, &.{ some_value, nil_value }) } };
+    var encoded: std.Io.Writer.Allocating = .init(allocator);
+    var writer: std.json.Stringify = .{ .writer = &encoded.writer };
+    try codec.writeValue(&writer, &module, allocator, nested);
+    const parsed = try codec.parse(allocator, encoded.written());
+    const decoded = try codec.decodeValue(&module, allocator, list_ty, parsed);
+    var roundtrip: std.Io.Writer.Allocating = .init(allocator);
+    var second_writer: std.json.Stringify = .{ .writer = &roundtrip.writer };
+    try codec.writeValue(&second_writer, &module, allocator, decoded);
+    try testing.expectEqualStrings(encoded.written(), roundtrip.written());
+
+    for ([_][]const u8{ "-9223372036854775808", "9223372036854775807" }) |literal| {
+        const integer = try codec.decodeValue(&module, allocator, builtin(&module, .int).?, try codec.parse(allocator, literal));
+        var int_json: std.Io.Writer.Allocating = .init(allocator);
+        var int_writer: std.json.Stringify = .{ .writer = &int_json.writer };
+        try codec.writeValue(&int_writer, &module, allocator, integer);
+        try testing.expectEqualStrings(literal, int_json.written());
+    }
+}
+
+fn findTypeDecl(module: *const saul.ir.core.CoreModule, name: []const u8) ?u32 {
+    for (module.type_decls.items, 0..) |declaration, index| {
+        if (std.mem.eql(u8, module.interner.get(declaration.name), name)) return @intCast(index);
+    }
+    return null;
+}
+
+fn builtin(module: *const saul.ir.core.CoreModule, kind: saul.ir.core.BuiltinType) ?saul.ir.core.TypeId {
+    for (module.types.items, 0..) |ty, index| {
+        if (ty.builtin == kind) return @enumFromInt(index);
+    }
+    return null;
+}
+
+fn findApplication(module: *const saul.ir.core.CoreModule, name: []const u8, args: []const saul.ir.core.TypeId) ?saul.ir.core.TypeId {
+    for (module.types.items, 0..) |ty, index| {
+        if (ty.kind != .application or ty.type_args.len != args.len or !std.mem.eql(u8, module.interner.get(ty.name), name)) continue;
+        var matches = true;
+        for (ty.type_args, args) |actual, expected| if (actual != expected) { matches = false; break; };
+        if (matches) return @enumFromInt(index);
+    }
+    return null;
+}
+
+test "pull shrinker minimizes a frozen withdrawal from a 15-step trace" {
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", laws, "PROOF", proof);
+    defer bundle.deinit();
+    try expectCompiled(&bundle);
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const allocator = scratch.allocator();
+    const machine = try codec.machine(&bundle.module, "Account");
+    const deposit = try codec.decodeAction(&bundle.module, allocator, machine, try codec.parse(allocator, "{\"name\":\"deposit\",\"args\":[15]}"));
+    const freeze = try codec.decodeAction(&bundle.module, allocator, machine, try codec.parse(allocator, "{\"name\":\"freeze\",\"args\":[]}"));
+    const withdraw = try codec.decodeAction(&bundle.module, allocator, machine, try codec.parse(allocator, "{\"name\":\"withdraw\",\"args\":[120]}"));
+    var actions: [15]codec.Value = undefined;
+    @memset(&actions, deposit);
+    actions[6] = freeze;
+    actions[12] = withdraw;
+    const init = [_]codec.Value{ .{ .nat = 100 }, .{ .nat = 20 } };
+    const trace = try generator.simulate(&bundle.module, allocator, machine, &init, &actions);
+    const encoded = try codec.encodeTrace(allocator, &bundle.module, trace);
+    var session = try ShrinkSession.start(&bundle.module, testing.allocator, "Account", encoded);
+    defer session.deinit();
+    var count: usize = 0;
+    while (try session.next()) |candidate| {
+        count += 1;
+        try testing.expect(count < 300);
+        const snapshot = try codec.parse(allocator, candidate);
+        try session.report(try hasFrozenWithdrawal(snapshot));
+    }
+    const best = try codec.parse(allocator, session.best());
+    try testing.expect(try hasFrozenWithdrawal(best));
+    const steps = (try codec.field(best, "steps")).array.items;
+    try testing.expectEqual(@as(usize, 2), steps.len);
+    const first_action = try codec.field(steps[0], "action");
+    try testing.expectEqualStrings("freeze", (try codec.field(first_action, "name")).string);
+    try testing.expect(try status(try codec.field(steps[0], "expected"), "accepted"));
+    const last_expected = try codec.field(steps[1], "expected");
+    try testing.expect(try status(last_expected, "rejected"));
+    try testing.expectEqualStrings("account_frozen", (try codec.field(last_expected, "reason")).string);
+    const action = try codec.field(steps[1], "action");
+    try testing.expectEqualStrings("withdraw", (try codec.field(action, "name")).string);
+    try testing.expectEqual(@as(u64, 0), try nat((try codec.field(action, "args")).array.items[0]));
+}
+
+fn hasFrozenWithdrawal(trace: std.json.Value) !bool {
+    for ((try codec.field(trace, "steps")).array.items) |step| {
+        const expected = try codec.field(step, "expected");
+        if (try status(expected, "accepted")) continue;
+        const action = try codec.field(step, "action");
+        if (std.mem.eql(u8, (try codec.field(action, "name")).string, "withdraw") and
+            std.mem.eql(u8, (try codec.field(expected, "reason")).string, "account_frozen")) return true;
+    }
+    return false;
+}
+
+fn status(result: std.json.Value, expected: []const u8) !bool {
+    return std.mem.eql(u8, (try codec.field(result, "status")).string, expected);
+}
+
+fn nat(value: std.json.Value) !u64 {
+    return std.fmt.parseUnsigned(u64, value.number_string, 10);
+}
+
+fn expectCompiled(bundle: *const Bundle) !void {
+    for (bundle.diagnostics.slice()) |entry| {
+        std.debug.print("{s}: {s}\n", .{ @tagName(entry.kind), entry.message });
+    }
+    try testing.expectEqual(@as(usize, 0), bundle.diagnostics.len());
+}
+
+test "counterexample search distinguishes a false law from an unclosed true law" {
+    const core = saul.ir.core;
+    var module = try core.CoreModule.init(testing.allocator);
+    defer module.deinit();
+    const name = try module.intern("n");
+    const variable = try module.addExpression(.{ .variable = name });
+    const zero = try module.addExpression(.{ .nat = 0 });
+    const false_goal = try module.addProposition(.{ .eq = .{ .lhs = variable, .rhs = zero } });
+    const true_goal = try module.addProposition(.{ .eq = .{ .lhs = variable, .rhs = variable } });
+    const params = [_]core.Param{.{ .name = name, .ty = @fromBackingInt(@intCast(1)) }};
+    const allocator = module.allocator();
+    const witness = try saul.conformance.counterexample.find(testing.io, &module, allocator, false_goal, &params);
+    try testing.expectEqualStrings("{\"n\":1}", witness.?);
+    try testing.expectEqual(null, try saul.conformance.counterexample.find(testing.io, &module, allocator, true_goal, &params));
+}
