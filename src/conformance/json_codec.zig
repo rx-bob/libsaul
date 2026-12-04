@@ -231,16 +231,22 @@ pub fn describeMachineJson(module: *const ir.CoreModule, allocator: std.mem.Allo
     const action_id = try schema.typeRef(info.action_type, null);
     const world_id = if (world(module, info)) |associated| try schema.typeRef(associated.state_type, null) else null;
     const effects = try schema.effects();
+    const action_type = module.types.items[@backingInt(info.action_type)];
+    const actions = module.type_decls.items[action_type.decl orelse return error.InvalidValue].constructors;
+    const targets = try @import("premise.zig").compile(module, arena.allocator(), info, actions);
+    const target_names = try arena.allocator().alloc([]const u8, targets.len);
+    for (targets, target_names) |target, *target_name| target_name.* = module.interner.get(target.law.name);
     try schema.completeDeclarations();
     std.json.Stringify.value(.{
         .ok = true,
-        .schema_version = .{ .major = @as(u32, 1), .minor = @as(u32, 4) },
+        .schema_version = .{ .major = @as(u32, 1), .minor = @as(u32, 5) },
         .machine = module.interner.get(info.name),
         .init = init,
         .state_type = state_id,
         .action_type = action_id,
         .world_type = world_id,
         .effects = effects,
+        .coverage_targets = target_names,
         .types = schema.types.items,
     }, .{ .emit_null_optional_fields = false }, writer) catch return error.WriteFailed;
 }

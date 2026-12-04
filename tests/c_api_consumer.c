@@ -171,7 +171,7 @@ static void test_machine_description(void) {
     saul_bundle_free(bundle);
     assert(first.ptr && second.ptr && first.len == second.len);
     assert(memcmp(first.ptr, second.ptr, first.len) == 0);
-    assert(contains(first, "\"schema_version\":{\"major\":1,\"minor\":4}"));
+    assert(contains(first, "\"schema_version\":{\"major\":1,\"minor\":5}"));
     assert(contains(first, "\"machine\":\"Account\""));
     assert(!contains(first, "\"world_type\""));
     assert(contains(first, "\"effects\":[]"));
@@ -574,6 +574,8 @@ static void check_and_free(ReplayCheck check, SaulBytes expected, SaulBytes actu
 
 static void check_router_description(SaulBundle *bundle, SaulBytes machine) {
     SaulBytes description = saul_machine_describe(bundle, machine);
+    assert(contains(description, "\"coverage_targets\":["));
+    assert(contains(description, "\"reroutes_after_expiry\""));
     size_t world = read_schema_id(description, "\"world_type\":");
     size_t owned = read_schema_id(description, "{\"name\":\"first_owned\",\"type\":");
     size_t ttl = read_schema_id(description, "{\"name\":\"first_ttl\",\"type\":");
