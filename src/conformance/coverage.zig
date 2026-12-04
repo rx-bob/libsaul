@@ -84,18 +84,7 @@ pub const Run = struct {
         } else return error.InvalidValue;
         var memory: std.heap.ArenaAllocator = .init(self.allocator);
         defer memory.deinit();
-        const scratch = memory.allocator();
-        const statuses = try scratch.alloc(enum { miss, hit, unavailable }, self.targets.len);
-        for (self.targets, statuses) |target, *status| {
-            const hit = target.observe(self.module, scratch, pre_state, action) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    status.* = .unavailable;
-                    continue;
-                },
-            };
-            status.* = if (hit) .hit else .miss;
-        }
+        const statuses = try self.evaluateTargets(memory.allocator(), action, pre_state);
         try self.branches.ensureUnusedCapacity(self.allocator, branches.len);
         if (self.first == null) {
             if (snapshot) |state| {
@@ -111,11 +100,7 @@ pub const Run = struct {
             hit.value_ptr.* +|= 1;
         }
 
-        for (self.targets, statuses) |*target, status| switch (status) {
-            .hit => target.count +|= 1,
-            .unavailable => target.unsupported = .evaluation_failed,
-            .miss => {},
-        };
+        self.creditTargets(statuses);
 
         if (snapshot) |state| {
             self.snapshots +|= 1;
@@ -124,6 +109,37 @@ pub const Run = struct {
                 field.varied = field.varied or !first.field(field.name).?.eql(state.field(field.name).?);
             }
         }
+    }
+
+    pub fn observeWitness(self: *Run, action: runtime.Value, pre_state: runtime.Value) codec.Error!void {
+        var memory: std.heap.ArenaAllocator = .init(self.allocator);
+        defer memory.deinit();
+        self.creditTargets(try self.evaluateTargets(memory.allocator(), action, pre_state));
+    }
+
+    const Credit = enum { miss, hit, unavailable };
+
+    fn evaluateTargets(self: *const Run, scratch: Allocator, action: runtime.Value, pre_state: runtime.Value) codec.Error![]const Credit {
+        const statuses = try scratch.alloc(Credit, self.targets.len);
+        for (self.targets, statuses) |target, *status| {
+            const hit = target.observe(self.module, scratch, pre_state, action) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    status.* = .unavailable;
+                    continue;
+                },
+            };
+            status.* = if (hit) .hit else .miss;
+        }
+        return statuses;
+    }
+
+    fn creditTargets(self: *Run, statuses: []const Credit) void {
+        for (self.targets, statuses) |*target, status| switch (status) {
+            .hit => target.count +|= 1,
+            .unavailable => target.unsupported = .evaluation_failed,
+            .miss => {},
+        };
     }
 
     pub fn writeReport(self: *const Run, sources: []const Source, writer: *std.Io.Writer) codec.Error!void {
@@ -137,6 +153,9 @@ pub const Run = struct {
         try json.write(true);
         try json.objectField("machine");
         try json.write(self.module.interner.get(self.machine.name));
+        try json.objectField("contract_id");
+        const identity = contractId(sources);
+        try json.write(identity[0..]);
         try json.objectField("snapshots");
         try json.write(self.snapshots);
 
@@ -224,6 +243,17 @@ pub const Run = struct {
         return codec.shortName(self.module.interner.get(symbol));
     }
 };
+
+pub fn contractId(sources: []const Source) [64]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    for (sources) |source| {
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, source.text.len, .little);
+        hash.update(&length);
+        hash.update(source.text);
+    }
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+}
 
 const SourceSpan = struct { source: []const u8, start: u32, end: u32 };
 

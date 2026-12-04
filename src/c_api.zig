@@ -1,6 +1,7 @@
 const std = @import("std");
 const Bundle = @import("frontend/bundle.zig").Bundle;
 const codec = @import("conformance/json_codec.zig");
+const witness = @import("conformance/witness.zig");
 const replay = @import("conformance/replay.zig");
 const coverage = @import("conformance/coverage.zig");
 const generator = @import("conformance/generator.zig");
@@ -231,16 +232,38 @@ export fn saul_coverage_report_required(run_ptr: ?*SaulCoverage, required_json: 
     defer memory.deinit();
     const scratch = memory.allocator();
     const requirements = codec.parse(scratch, input) catch |err| return diagnostic(err);
-    if (requirements != .array) return diagnostic(error.InvalidValue);
-    const names = scratch.alloc([]const u8, requirements.array.items.len) catch |err| return diagnostic(err);
-    for (requirements.array.items, names) |entry, *name| {
-        if (entry != .string) return diagnostic(error.InvalidValue);
-        name.* = entry.string;
-    }
+    const names = codec.stringArray(scratch, requirements) catch |err| return diagnostic(err);
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     run.run.writeReportRequired(handle.bundle.sources, names, &out.writer) catch |err| return diagnostic(err);
     return SaulBytes.from(out.toOwnedSlice() catch |err| return diagnostic(err));
+}
+
+export fn saul_coverage_search(run_ptr: ?*SaulCoverage, search_json: SaulBytes) callconv(.c) SaulBytes {
+    const run = run_ptr orelse return diagnostic(error.InvalidCoverage);
+    const input = search_json.slice() orelse return diagnostic(error.InvalidBytes);
+    const handle = run.owner;
+    handle.acquire();
+    defer handle.lock.unlock();
+    var memory = std.heap.ArenaAllocator.init(allocator);
+    defer memory.deinit();
+    const scratch = memory.allocator();
+    const request = codec.parse(scratch, input) catch |err| return diagnostic(err);
+    if (request != .object or request.object.count() != 4) return diagnostic(error.InvalidValue);
+    const names = codec.stringArray(scratch, codec.field(request, "targets") catch |err| return diagnostic(err)) catch |err| return diagnostic(err);
+    const limits = decodeWitnessLimits(request) catch |err| return diagnostic(err);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    witness.writeSearch(&run.run, handle.bundle.sources, allocator, names, limits, &out.writer) catch |err| return diagnostic(err);
+    return SaulBytes.from(out.toOwnedSlice() catch |err| return diagnostic(err));
+}
+
+fn decodeWitnessLimits(request: std.json.Value) codec.Error!witness.Limits {
+    return .{
+        .depth = try codec.unsigned(try codec.field(request, "depth")),
+        .states = try codec.unsigned(try codec.field(request, "states")),
+        .inputs = try codec.unsigned(try codec.field(request, "inputs")),
+    };
 }
 
 export fn saul_coverage_free(run_ptr: ?*SaulCoverage) callconv(.c) void {

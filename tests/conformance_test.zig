@@ -829,6 +829,29 @@ test "coverage requires the complete premise and the same action arguments" {
     try testing.expectEqualStrings("unsupported", (try codec.field(requirements[1], "status")).string);
     try testing.expectEqualStrings("unknown", (try codec.field(requirements[2], "status")).string);
     try testing.expectEqual(false, (try codec.field(report, "requirements_met")).bool);
+
+    const targets = &.{"nested"};
+    var shallow: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer shallow.deinit();
+    try saul.conformance.witness.writeSearch(&run, bundle.sources, testing.allocator, targets, .{ .depth = 1, .states = 8, .inputs = 8 }, &shallow.writer);
+    try expectContains(shallow.written(), "\"status\":\"no_witness\"");
+    var exhausted: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer exhausted.deinit();
+    try saul.conformance.witness.writeSearch(&run, bundle.sources, testing.allocator, targets, .{ .depth = 2, .states = 1, .inputs = 8 }, &exhausted.writer);
+    try expectContains(exhausted.written(), "\"explored_states\":1");
+    try expectContains(exhausted.written(), "\"status\":\"no_witness\"");
+
+    var first: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer first.deinit();
+    var second: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer second.deinit();
+    const bounds: saul.conformance.witness.Limits = .{ .depth = 2, .states = 8, .inputs = 8 };
+    try saul.conformance.witness.writeSearch(&run, bundle.sources, testing.allocator, targets, bounds, &first.writer);
+    try saul.conformance.witness.writeSearch(&run, bundle.sources, testing.allocator, targets, bounds, &second.writer);
+    try testing.expectEqualStrings(first.written(), second.written());
+    try expectContains(first.written(), "\"status\":\"found\"");
+    try expectContains(first.written(), "\"steps\":[{\"action\":{\"name\":\"freeze\",\"args\":[]}},{\"action\":{\"name\":\"withdraw\",\"args\":[1,1]}}]");
+    try testing.expectEqual(2, run.targets[0].count);
 }
 
 const monitored_laws =
@@ -1137,4 +1160,74 @@ fn expectTotalMapArgs(trace: std.json.Value) !void {
     try testing.expectEqualSlices(u8, "t1", values.keys()[1]);
     try testing.expectEqualSlices(u8, "t3", values.keys()[2]);
     try testing.expectEqual(3, values.count());
+}
+
+test "witness state deduplication retains distinct worlds" {
+    const laws_source =
+        "machine WorldCover\n" ++
+        "  field ready: Bool\n" ++
+        "  world ttl: Nat\n" ++
+        "  init()\n" ++
+        "  action probe()\n" ++
+        "  env action advance()\n" ++
+        "  law :ready_probe do |service: WorldCover|\n" ++
+        "    implies service.ready, service.probe().accepted?\n" ++
+        "  end\n" ++
+        "end\n";
+    const proof_source =
+        "require \"LAWS\"\n" ++
+        "implement WorldCover\n" ++
+        "  def init() : StepResult(WorldCover)\n" ++
+        "    StepResult.accepted(WorldCover.new(ready: false))\n" ++
+        "  end\n" ++
+        "  on probe() do\n    self\n  end\n" ++
+        "end\n" ++
+        "implement WorldCoverWorld\n" ++
+        "  def init() : StepResult(WorldCoverWorld)\n" ++
+        "    StepResult.accepted(WorldCoverWorld.new(ttl: 2))\n" ++
+        "  end\n" ++
+        "  on advance() do\n    self.with(ttl: self.ttl - 1)\n  end\n" ++
+        "end\n" ++
+        "proof :ready_probe do |service|\n  qed\nend\n";
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", laws_source, "PROOF", proof_source);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    var run = try saul.conformance.coverage.Run.init(&bundle.module, testing.allocator, "WorldCover");
+    defer run.deinit();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    try saul.conformance.witness.writeSearch(&run, bundle.sources, testing.allocator, &.{"ready_probe"}, .{ .depth = 4, .states = 8, .inputs = 2 }, &output.writer);
+    try expectContains(output.written(), "\"explored_states\":3");
+    try expectContains(output.written(), "\"status\":\"no_witness\"");
+}
+
+test "witness enumeration supplies every finite key in map inputs" {
+    const source =
+        "type Key\n  a\n  b\nend\n" ++
+        "machine MapCover\n" ++
+        "  field ready: Bool\n" ++
+        "  init(flags: Map(Key, Bool))\n" ++
+        "  action probe(flags: Map(Key, Bool))\n" ++
+        "  law :specific_flags do |service: MapCover, flags: Map(Key, Bool)|\n" ++
+        "    implies flags.lookup(Key.a) and not flags.lookup(Key.b), service.probe(flags).accepted?\n" ++
+        "  end\n" ++
+        "end\n" ++
+        "implement MapCover\n" ++
+        "  def init(flags: Map(Key, Bool)) : StepResult(MapCover)\n" ++
+        "    StepResult.accepted(MapCover.new(ready: flags.lookup(Key.b)))\n" ++
+        "  end\n" ++
+        "  on probe(flags: Map(Key, Bool)) do\n    self\n  end\n" ++
+        "end\n" ++
+        "proof :specific_flags do |service, flags|\n  qed\nend\n";
+    var bundle = try Bundle.compileSingle(testing.allocator, "map-witness.saul", source);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    var run = try saul.conformance.coverage.Run.init(&bundle.module, testing.allocator, "MapCover");
+    defer run.deinit();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    try saul.conformance.witness.writeSearch(&run, bundle.sources, testing.allocator, &.{"specific_flags"}, .{ .depth = 1, .states = 8, .inputs = 4 }, &output.writer);
+    try expectContains(output.written(), "\"status\":\"found\"");
+    try expectContains(output.written(), "\"init_args\":[{\"a\":false,\"b\":false}]");
+    try expectContains(output.written(), "\"args\":[{\"a\":true,\"b\":false}]");
 }

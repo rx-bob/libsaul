@@ -136,7 +136,8 @@ void saul_replay_free(SaulReplay* replay);
  * Normal replays credit actions and source branches when finishing with a
  * valid observation, including rejected actions and diverging observations.
  * Initialization, host crashes, and the other replay purposes add no normal
- * coverage. An unfinished step adds no coverage.
+ * coverage. A matched witness action credits only applicable premise targets.
+ * An unfinished step adds no coverage.
  *
  * A report has ok, machine, snapshots, actions, branches, and fields. Actions
  * include their declared name, span and count. Branch entries include action,
@@ -160,6 +161,11 @@ SaulBytes saul_coverage_report(SaulCoverage* run);
  * when all requirements hit. An unhit requirement is not a native error.
  */
 SaulBytes saul_coverage_report_required(SaulCoverage* run, SaulBytes required_json);
+/* Search takes {"targets":[...],"depth":N,"states":N,"inputs":N}. The
+ * bounds limit path length, visited states, and input attempts per state.
+ * Search returns candidate inputs and does not credit any coverage.
+ */
+SaulBytes saul_coverage_search(SaulCoverage* run, SaulBytes search_json);
 void saul_coverage_free(SaulCoverage* run);
 
 SaulShrinker* saul_shrinker_start(SaulBundle* bundle, SaulBytes machine, SaulBytes failing_trace_json);

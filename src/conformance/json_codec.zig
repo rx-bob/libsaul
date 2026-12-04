@@ -239,7 +239,7 @@ pub fn writeValue(json: *std.json.Stringify, module: *const ir.CoreModule, alloc
     }
 }
 
-fn writeValues(json: *std.json.Stringify, module: *const ir.CoreModule, allocator: std.mem.Allocator, values: []const Value) Error!void {
+pub fn writeValues(json: *std.json.Stringify, module: *const ir.CoreModule, allocator: std.mem.Allocator, values: []const Value) Error!void {
     try json.beginArray();
     for (values) |value| try writeValue(json, module, allocator, value);
     try json.endArray();
@@ -266,6 +266,16 @@ fn writeOutcome(json: *std.json.Stringify, module: *const ir.CoreModule, allocat
     try json.endObject();
 }
 
+pub fn writeAction(json: *std.json.Stringify, module: *const ir.CoreModule, allocator: std.mem.Allocator, action: Value) Error!void {
+    if (action != .variant) return error.InvalidValue;
+    try json.beginObject();
+    try json.objectField("name");
+    try json.write(shortName(module.interner.get(action.variant.name)));
+    try json.objectField("args");
+    try writeValues(json, module, allocator, action.variant.args);
+    try json.endObject();
+}
+
 pub fn writeTrace(json: *std.json.Stringify, module: *const ir.CoreModule, allocator: std.mem.Allocator, trace: Trace) Error!void {
     try json.beginObject();
     try json.objectField("init_args");
@@ -275,15 +285,9 @@ pub fn writeTrace(json: *std.json.Stringify, module: *const ir.CoreModule, alloc
     try json.objectField("steps");
     try json.beginArray();
     for (trace.steps) |step| {
-        if (step.action != .variant) return error.InvalidValue;
         try json.beginObject();
         try json.objectField("action");
-        try json.beginObject();
-        try json.objectField("name");
-        try json.write(shortName(module.interner.get(step.action.variant.name)));
-        try json.objectField("args");
-        try writeValues(json, module, allocator, step.action.variant.args);
-        try json.endObject();
+        try writeAction(json, module, allocator, step.action);
         if (step.environment) {
             try json.objectField("environment");
             try json.write(true);
@@ -461,6 +465,22 @@ pub fn decodeObservation(module: *ir.CoreModule, allocator: std.mem.Allocator, i
         } };
     }
     return error.InvalidValue;
+}
+
+pub fn stringArray(allocator: std.mem.Allocator, json: std.json.Value) Error![]const []const u8 {
+    if (json != .array) return error.InvalidValue;
+    const values = try allocator.alloc([]const u8, json.array.items.len);
+    for (json.array.items, values) |entry, *value| {
+        if (entry != .string) return error.InvalidValue;
+        value.* = entry.string;
+    }
+    return values;
+}
+
+pub fn unsigned(json: std.json.Value) Error!u32 {
+    if (json != .number_string) return error.InvalidValue;
+    for (json.number_string) |digit| if (!std.ascii.isDigit(digit)) return error.InvalidValue;
+    return std.fmt.parseUnsigned(u32, json.number_string, 10) catch error.InvalidValue;
 }
 
 pub fn field(json: std.json.Value, key: []const u8) Error!std.json.Value {

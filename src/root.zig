@@ -28,6 +28,7 @@ pub const kernel = struct {
 };
 
 pub const conformance = struct {
+    pub const witness = @import("conformance/witness.zig");
     pub const replay = @import("conformance/replay.zig");
     pub const coverage = @import("conformance/coverage.zig");
     pub const json_codec = @import("conformance/json_codec.zig");

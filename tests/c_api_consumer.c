@@ -117,6 +117,10 @@ static void replay_account_test(void) {
     saul_bytes_free(report);
     expect_and_free(saul_coverage_report_required(coverage, input("[\"unknown_law\"]")), "\"status\":\"unknown\"");
     expect_and_free(saul_coverage_report_required(coverage, input("[true]")), "InvalidValue");
+    expect_and_free(saul_coverage_search(coverage,
+        input("{\"targets\":[\"unknown_law\"],\"depth\":0,\"states\":0,\"inputs\":0}")), "\"reason\":\"unknown_target\"");
+    expect_and_free(saul_coverage_search(coverage,
+        input("{\"targets\":[],\"depth\":-1,\"states\":2,\"inputs\":3}")), "InvalidValue");
     saul_coverage_free(coverage);
     expect_and_free(saul_coverage_report(NULL), "InvalidCoverage");
     for (size_t i = 0; i < sizeof(sessions) / sizeof(*sessions); ++i) saul_replay_free(sessions[i]);

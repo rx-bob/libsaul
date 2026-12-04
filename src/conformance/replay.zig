@@ -317,9 +317,13 @@ pub const Session = struct {
         verdict.effects = pending.effects.items;
         const bytes = try verdict.encode(self.module, self.allocator);
         errdefer self.allocator.free(bytes);
-        if (self.purpose == .normal) {
-            if (self.coverage_run) |run| {
-                if (pending.action_value) |action| try run.observe(action, self.state.?, branches, observation);
+        if (self.coverage_run) |run| {
+            if (pending.action_value) |action| {
+                switch (self.purpose) {
+                    .normal => try run.observe(action, self.state.?, branches, observation),
+                    .witness => if (verdict.kind == .matched) try run.observeWitness(action, self.state.?),
+                    .shrink, .setup => {},
+                }
             }
         }
 
