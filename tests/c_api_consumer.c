@@ -26,7 +26,82 @@ static void expect_and_free(SaulBytes bytes, const char *text) {
     saul_bytes_free(bytes);
 }
 
+static void replay_account_test(void) {
+    static const char laws[] =
+        "machine Account\n"
+        "  field balance: Nat\n"
+        "  init(initial: Nat)\n"
+        "  action deposit(amount: Nat)\n"
+        "end\n";
+    static const char proof[] =
+        "require \"LAWS\"\n"
+        "implement Account\n"
+        "  def init(initial: Nat) : StepResult(Account)\n"
+        "    guard initial > 0, :below_minimum\n"
+        "    StepResult.accepted(Account.new(balance: initial))\n"
+        "  end\n"
+        "  on deposit(amount: Nat) do\n"
+        "    self.with(balance: self.balance + amount)\n"
+        "  end\n"
+        "end\n";
+    static const char deposit[] = "{\"name\":\"deposit\",\"args\":[1]}";
+    static const char observed_two[] = "{\"status\":\"accepted\",\"state\":{\"balance\":2}}";
+    static const char *replies[] = {
+        "{\"ok\":true,\"kind\":\"matched\",\"action\":\"init\",\"field_path\":[],\"expected\":null,\"actual\":null}",
+        "{\"ok\":true,\"kind\":\"matched\",\"action\":\"deposit\",\"field_path\":[],\"expected\":null,\"actual\":null}",
+        "{\"ok\":true,\"kind\":\"field_mismatch\",\"action\":\"deposit\",\"field_path\":[\"balance\"],\"expected\":3,\"actual\":4}",
+    };
+    SaulBundle *bundle = saul_bundle_compile(input("LAWS"), input(laws), input("PROOF"), input(proof));
+    assert(bundle);
+    assert(saul_replay_start(bundle, input("Unknown")) == NULL);
+    SaulReplay *sessions[] = {
+        saul_replay_start(bundle, input("Account")),
+        saul_replay_start(bundle, input("Account")),
+        saul_replay_start(bundle, input("Account")),
+    };
+    for (size_t i = 0; i < sizeof(sessions) / sizeof(*sessions); ++i) assert(sessions[i]);
+    saul_bundle_free(bundle); /* Replay handles retain the bundle. */
+
+    static const struct {
+        size_t session;
+        bool init;
+        const char *args;
+        const char *observation;
+        size_t reply;
+    } transitions[] = {
+        {0, true, "[1]", "{\"status\":\"accepted\",\"state\":{\"balance\":1}}", 0},
+        {1, true, "[10]", "{\"status\":\"accepted\",\"state\":{\"balance\":10}}", 0},
+        {0, false, deposit, observed_two, 1},
+        {1, false, deposit, "{\"status\":\"accepted\",\"state\":{\"balance\":11}}", 1},
+        {2, true, "[0]", "{\"status\":\"rejected\",\"reason\":\"below_minimum\"}", 0},
+        {0, false, deposit, "{\"status\":\"accepted\",\"state\":{\"balance\":4}}", 2},
+    };
+    for (size_t i = 0; i < sizeof(transitions) / sizeof(*transitions); ++i) {
+        SaulReplay *replay = sessions[transitions[i].session];
+        SaulBytes args = input(transitions[i].args);
+        SaulBytes observation = input(transitions[i].observation);
+        if (transitions[i].init) {
+            expect_and_free(saul_replay_begin_init(replay, args), "{\"ok\":true,\"state_fields\":[\"balance\"]}");
+            expect_and_free(saul_replay_finish_init(replay, observation), replies[transitions[i].reply]);
+        } else {
+            expect_and_free(saul_replay_begin_action(replay, args), "{\"ok\":true}");
+            if (i == 2) {
+                expect_and_free(saul_replay_finish_action(replay, input("{")), "InvalidJson");
+                expect_and_free(saul_replay_finish_action(replay, input("{\"status\":\"accepted\",\"state\":{}}")), "InvalidValue");
+            }
+            expect_and_free(saul_replay_finish_action(replay, observation), replies[transitions[i].reply]);
+        }
+    }
+    expect_and_free(saul_replay_finish_action(sessions[1], input(observed_two)), "InvalidReplayOrder");
+    expect_and_free(saul_replay_begin_action(sessions[0], input(deposit)), "ReplayTerminated");
+    expect_and_free(saul_replay_begin_action(sessions[2], input(deposit)), "ReplayTerminated");
+    expect_and_free(saul_replay_begin_action(NULL, input(deposit)), "InvalidReplay");
+    for (size_t i = 0; i < sizeof(sessions) / sizeof(*sessions); ++i) saul_replay_free(sessions[i]);
+    saul_replay_free(NULL);
+}
+
 void saul_c_consumer_test(void) {
+    replay_account_test();
     static const char laws[] =
         "machine Counter\n"
         "  field value: Nat\n"
@@ -94,6 +169,7 @@ void saul_c_consumer_test(void) {
     SaulBytes empty = {0};
     SaulBundle *bad = saul_bundle_compile(input("malformed.saul"), input("law ???"), empty, empty);
     assert(bad);
+    assert(saul_replay_start(bad, machine) == NULL);
     expect_and_free(saul_bundle_verify(bad), "\"ok\":false");
     expect_and_free(saul_machine_init(bad, machine, input("[]")), "UnverifiedBundle");
     saul_bundle_free(bad);

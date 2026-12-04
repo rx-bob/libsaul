@@ -28,6 +28,7 @@ pub const kernel = struct {
 };
 
 pub const conformance = struct {
+    pub const replay = @import("conformance/replay.zig");
     pub const json_codec = @import("conformance/json_codec.zig");
     pub const generator = @import("conformance/generator.zig");
     pub const shrinker = @import("conformance/shrinker.zig");

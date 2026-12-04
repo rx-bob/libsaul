@@ -262,3 +262,91 @@ test "counterexample search distinguishes a false law from an unclosed true law"
     try testing.expectEqualStrings("{\"n\":1}", witness.?);
     try testing.expectEqual(null, try saul.conformance.counterexample.find(testing.io, &module, allocator, true_goal, &params, .universal));
 }
+
+test "replay handles keep protocol state and exact integers independent" {
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", laws, "PROOF", proof);
+    defer bundle.deinit();
+    try expectCompiled(&bundle);
+    const Replay = saul.conformance.replay.Session;
+    var left = try Replay.start(&bundle.module, testing.allocator, "Account");
+    defer left.deinit();
+    var right = try Replay.start(&bundle.module, testing.allocator, "Account");
+    defer right.deinit();
+
+    const deposit = "{\"name\":\"deposit\",\"args\":[1]}";
+    const zero = "{\"name\":\"deposit\",\"args\":[0]}";
+    const initial = "{\"status\":\"accepted\",\"state\":{\"frozen\":false,\"min_balance\":0,\"balance\":18446744073709551615}}";
+    try testing.expectError(error.InvalidReplayOrder, left.begin(.action, deposit));
+    try testing.expectError(error.InvalidReplayOrder, left.finish(.init, initial));
+    try testing.expectError(error.InvalidJson, left.begin(.init, "["));
+    try left.begin(.init, "[18446744073709551615,0]");
+    try right.begin(.init, "[0,0]");
+    try testing.expectError(error.InvalidReplayOrder, left.begin(.init, "[0,0]"));
+    try testing.expectError(error.InvalidReplayOrder, left.finish(.action, initial));
+    try testing.expectError(error.InvalidValue, left.finish(.init, "{\"status\":\"accepted\",\"state\":{\"balance\":1}}"));
+    try expectReplayKind(&left, .init, initial, "matched");
+    try expectReplayKind(&right, .init, "{\"status\":\"accepted\",\"state\":{\"balance\":0,\"frozen\":false,\"min_balance\":0}}", "matched");
+
+    try left.begin(.action, deposit);
+    try right.begin(.action, zero);
+    try expectReplayKind(&right, .action, "{\"status\":\"rejected\",\"reason\":\"zero_deposit\"}", "matched");
+    try expectReplayKind(&left, .action, "{\"status\":\"accepted\",\"state\":{\"balance\":18446744073709551616,\"min_balance\":0,\"frozen\":false}}", "matched");
+    try testing.expectError(error.InvalidReplayOrder, right.finish(.action, initial));
+    try right.begin(.action, deposit);
+    try expectReplayKind(&right, .action, "{\"status\":\"accepted\",\"state\":{\"balance\":1,\"frozen\":false,\"min_balance\":0}}", "matched");
+
+    try left.begin(.action, deposit);
+    // Another decoder may grow the bundle interner during the host action.
+    var long_symbol: [32768]u8 = undefined;
+    @memset(&long_symbol, 'x');
+    _ = try bundle.module.intern(&long_symbol);
+    const verdict = try left.finish(.action, "{\"status\":\"accepted\",\"state\":{\"balance\":18446744073709551618,\"min_balance\":0,\"frozen\":false}}");
+    defer testing.allocator.free(verdict);
+    try testing.expectEqualStrings(
+        "{\"ok\":true,\"kind\":\"field_mismatch\",\"action\":\"deposit\",\"field_path\":[\"balance\"],\"expected\":18446744073709551617,\"actual\":18446744073709551618}",
+        verdict,
+    );
+    try testing.expectError(error.ReplayTerminated, left.begin(.action, deposit));
+    try right.begin(.action, zero);
+    try expectReplayKind(&right, .action, "{\"status\":\"host_crash\"}", "host_crash");
+    try testing.expectError(error.ReplayTerminated, right.begin(.action, zero));
+}
+
+fn expectReplayKind(session: *saul.conformance.replay.Session, operation: saul.conformance.replay.Operation, observation: []const u8, kind: []const u8) !void {
+    const bytes = try session.finish(operation, observation);
+    defer testing.allocator.free(bytes);
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const verdict = try codec.parse(scratch.allocator(), bytes);
+    try testing.expectEqualStrings(kind, (try codec.field(verdict, "kind")).string);
+}
+
+test "replay reports status and reason divergence separately" {
+    var bundle = try Bundle.compile(testing.allocator, "LAWS", laws, "PROOF", proof);
+    defer bundle.deinit();
+    try expectCompiled(&bundle);
+    const Replay = saul.conformance.replay.Session;
+    const cases = [_]struct { observation: []const u8, reply: []const u8 }{
+        .{
+            .observation = "{\"status\":\"accepted\",\"state\":{\"balance\":1,\"min_balance\":1,\"frozen\":false}}",
+            .reply = "{\"ok\":true,\"kind\":\"status_mismatch\",\"action\":\"init\",\"field_path\":[\"status\"],\"expected\":\"rejected\",\"actual\":\"accepted\"}",
+        },
+        .{
+            .observation = "{\"status\":\"rejected\",\"reason\":\"bad_input\"}",
+            .reply = "{\"ok\":true,\"kind\":\"reason_mismatch\",\"action\":\"init\",\"field_path\":[\"reason\"],\"expected\":\"below_minimum\",\"actual\":\"bad_input\"}",
+        },
+        .{
+            .observation = "{\"status\":\"rejected\"}",
+            .reply = "{\"ok\":true,\"kind\":\"matched\",\"action\":\"init\",\"field_path\":[],\"expected\":null,\"actual\":null}",
+        },
+    };
+    for (cases) |case| {
+        var replay = try Replay.start(&bundle.module, testing.allocator, "Account");
+        defer replay.deinit();
+        try replay.begin(.init, "[0,1]");
+        const verdict = try replay.finish(.init, case.observation);
+        defer testing.allocator.free(verdict);
+        try testing.expectEqualStrings(case.reply, verdict);
+        try testing.expectError(error.ReplayTerminated, replay.begin(.init, "[1,1]"));
+    }
+}

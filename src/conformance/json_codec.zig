@@ -223,6 +223,30 @@ fn parseNumber(json: std.json.Value, natural: bool, allocator: std.mem.Allocator
     return if (natural) .{ .big_nat = number.toConst() } else .{ .big_int = number.toConst() };
 }
 
+pub const Observation = union(enum) { accepted: Value, rejected: ?[]const u8, host_crash };
+
+pub fn decodeObservation(module: *ir.CoreModule, allocator: std.mem.Allocator, info: ir.MachineMetadata, json: std.json.Value) Error!Observation {
+    const status = try field(json, "status");
+    if (status != .string) return error.InvalidValue;
+    if (std.mem.eql(u8, status.string, "accepted")) {
+        if (json.object.count() != 2) return error.InvalidValue;
+        return .{ .accepted = try decodeValue(module, allocator, info.state_type, try field(json, "state")) };
+    }
+    if (std.mem.eql(u8, status.string, "host_crash")) {
+        return if (json.object.count() == 1) .host_crash else error.InvalidValue;
+    }
+    if (std.mem.eql(u8, status.string, "rejected")) {
+        const reason = json.object.get("reason");
+        if (json.object.count() != (if (reason == null) @as(usize, 1) else 2)) return error.InvalidValue;
+        if (reason) |value| {
+            if (value != .string) return error.InvalidValue;
+            return .{ .rejected = value.string };
+        }
+        return .{ .rejected = null };
+    }
+    return error.InvalidValue;
+}
+
 pub fn field(json: std.json.Value, key: []const u8) Error!std.json.Value {
     if (json != .object) return error.InvalidValue;
     return json.object.get(key) orelse error.InvalidValue;

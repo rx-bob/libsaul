@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 typedef struct SaulBundle SaulBundle;
+typedef struct SaulReplay SaulReplay;
 typedef struct SaulShrinker SaulShrinker;
 
 typedef struct SaulBytes {
@@ -31,6 +32,39 @@ SaulBytes saul_machine_generate_traces(
     SaulBundle* bundle, SaulBytes machine,
     uint64_t seed, uint32_t count, uint32_t max_steps
 );
+
+/*
+ * Start returns NULL for an invalid bundle or machine, failed verification, or
+ * allocation failure. Each session borrows one verified bundle and retains a
+ * reference until saul_replay_free. Sessions have independent model state.
+ * Callers must coordinate release with any operations on the same handle.
+ *
+ * Begin init with an argument array, then begin actions with {"name":...,"args":[...]}.
+ * Every successful begin returns ok:true and requires a matching finish. Init
+ * also returns state_fields, an array of the declared state field names.
+ * Finish observes {"status":"accepted","state":{...}} with all named state fields,
+ * {"status":"rejected","reason":"..."} with an optional reason, or
+ * {"status":"host_crash"} for a host failure. A supplied rejection reason must
+ * match exactly.
+ *
+ * Finish returns an object with ok:true, kind, action ("init" during
+ * initialization), field_path, expected and actual. Field path is an array of
+ * field names and argument indices. Kind is matched, status_mismatch,
+ * field_mismatch, reason_mismatch, or host_crash. A match has an empty path and
+ * null expected and actual. A divergence, host crash, or matched rejected
+ * initialization terminates the session. A matched rejected action preserves
+ * the model state.
+ *
+ * Invalid calls return {"ok":false,"error":"..."} and preserve protocol state.
+ * Input slices are borrowed only during the call. Free all reply buffers with
+ * saul_bytes_free. An empty reply indicates allocation failure.
+ */
+SaulReplay* saul_replay_start(SaulBundle* bundle, SaulBytes machine);
+SaulBytes saul_replay_begin_init(SaulReplay* replay, SaulBytes args_json);
+SaulBytes saul_replay_finish_init(SaulReplay* replay, SaulBytes observation_json);
+SaulBytes saul_replay_begin_action(SaulReplay* replay, SaulBytes action_json);
+SaulBytes saul_replay_finish_action(SaulReplay* replay, SaulBytes observation_json);
+void saul_replay_free(SaulReplay* replay);
 
 SaulShrinker* saul_shrinker_start(SaulBundle* bundle, SaulBytes machine, SaulBytes failing_trace_json);
 /* A null pointer and zero length indicate convergence. Report each candidate before requesting another. */

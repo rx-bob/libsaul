@@ -1,6 +1,7 @@
 const std = @import("std");
 const Bundle = @import("frontend/bundle.zig").Bundle;
 const codec = @import("conformance/json_codec.zig");
+const replay = @import("conformance/replay.zig");
 const generator = @import("conformance/generator.zig");
 const ShrinkSession = @import("conformance/shrinker.zig").ShrinkSession;
 const render = @import("cli/render_json.zig");
@@ -40,6 +41,10 @@ const SaulBundle = struct {
         self.verified = ok;
         return ok;
     }
+};
+const SaulReplay = struct {
+    owner: *SaulBundle,
+    session: replay.Session,
 };
 const SaulShrinker = struct {
     owner: *SaulBundle,
@@ -129,6 +134,65 @@ export fn saul_machine_generate_traces(bundle_ptr: ?*SaulBundle, machine_name: S
     defer out.deinit();
     generator.generateTraces(&handle.bundle.module, allocator, name, seed, count, max_steps, &out.writer) catch |err| return diagnostic(err);
     return SaulBytes.from(out.toOwnedSlice() catch |err| return diagnostic(err));
+}
+
+export fn saul_replay_start(bundle_ptr: ?*SaulBundle, machine_name: SaulBytes) callconv(.c) ?*SaulReplay {
+    const handle = bundle_ptr orelse return null;
+    const name = machine_name.slice() orelse return null;
+    handle.acquire();
+    defer handle.lock.unlock();
+    if (!(handle.ensureVerified() catch return null)) return null;
+    const session = replay.Session.start(&handle.bundle.module, allocator, name) catch return null;
+    const playback = allocator.create(SaulReplay) catch return null;
+    playback.* = .{ .owner = handle, .session = session };
+    _ = handle.refs.fetchAdd(1, .monotonic);
+    return playback;
+}
+
+export fn saul_replay_begin_init(playback: ?*SaulReplay, args_json: SaulBytes) callconv(.c) SaulBytes {
+    return replayBegin(playback, .init, args_json);
+}
+
+export fn saul_replay_finish_init(playback: ?*SaulReplay, observation_json: SaulBytes) callconv(.c) SaulBytes {
+    return replayFinish(playback, .init, observation_json);
+}
+
+export fn saul_replay_begin_action(playback: ?*SaulReplay, action_json: SaulBytes) callconv(.c) SaulBytes {
+    return replayBegin(playback, .action, action_json);
+}
+
+export fn saul_replay_finish_action(playback: ?*SaulReplay, observation_json: SaulBytes) callconv(.c) SaulBytes {
+    return replayFinish(playback, .action, observation_json);
+}
+
+fn replayBegin(playback_ptr: ?*SaulReplay, operation: replay.Operation, bytes: SaulBytes) SaulBytes {
+    const playback = playback_ptr orelse return diagnostic(error.InvalidReplay);
+    const input = bytes.slice() orelse return diagnostic(error.InvalidBytes);
+    playback.owner.acquire();
+    defer playback.owner.lock.unlock();
+    const response = SaulBytes.from(playback.session.beginReply(operation) catch |err| return diagnostic(err));
+    playback.session.begin(operation, input) catch |err| {
+        saul_bytes_free(response);
+        return diagnostic(err);
+    };
+    return response;
+}
+
+fn replayFinish(playback_ptr: ?*SaulReplay, operation: replay.Operation, bytes: SaulBytes) SaulBytes {
+    const playback = playback_ptr orelse return diagnostic(error.InvalidReplay);
+    const input = bytes.slice() orelse return diagnostic(error.InvalidBytes);
+    playback.owner.acquire();
+    defer playback.owner.lock.unlock();
+    const response = playback.session.finish(operation, input) catch |err| return diagnostic(err);
+    return SaulBytes.from(response);
+}
+
+export fn saul_replay_free(playback_ptr: ?*SaulReplay) callconv(.c) void {
+    const playback = playback_ptr orelse return;
+    const owner = playback.owner;
+    playback.session.deinit();
+    allocator.destroy(playback);
+    saul_bundle_free(owner);
 }
 
 export fn saul_shrinker_start(bundle_ptr: ?*SaulBundle, machine_name: SaulBytes, failing_trace_json: SaulBytes) callconv(.c) ?*SaulShrinker {
