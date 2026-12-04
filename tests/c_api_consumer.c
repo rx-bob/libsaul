@@ -115,6 +115,8 @@ static void replay_account_test(void) {
     assert(contains(report, "\"kind\":\"match_arm\",\"outcome\":0,\"count\":2"));
     assert(contains(report, "\"name\":\"balance\",\"varied\":true,\"first\":2"));
     saul_bytes_free(report);
+    expect_and_free(saul_coverage_report_required(coverage, input("[\"unknown_law\"]")), "\"status\":\"unknown\"");
+    expect_and_free(saul_coverage_report_required(coverage, input("[true]")), "InvalidValue");
     saul_coverage_free(coverage);
     expect_and_free(saul_coverage_report(NULL), "InvalidCoverage");
     for (size_t i = 0; i < sizeof(sessions) / sizeof(*sessions); ++i) saul_replay_free(sessions[i]);

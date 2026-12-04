@@ -3,6 +3,7 @@ const ir = @import("../ir/core.zig");
 const eval = @import("../kernel/eval.zig");
 const runtime = @import("../kernel/value.zig");
 const codec = @import("json_codec.zig");
+const premise = @import("premise.zig");
 const Source = @import("../frontend/bundle.zig").Source;
 const Span = @import("../ir/span.zig").Span;
 const Allocator = std.mem.Allocator;
@@ -24,6 +25,8 @@ pub const Run = struct {
     machine: ir.MachineMetadata,
     allocator: Allocator,
     first_memory: std.heap.ArenaAllocator,
+    target_memory: std.heap.ArenaAllocator,
+    targets: []premise.Target,
     actions: []const ir.Constructor,
     action_counts: []u64,
     branches: std.AutoArrayHashMapUnmanaged(BranchKey, u64) = .empty,
@@ -41,12 +44,18 @@ pub const Run = struct {
         errdefer allocator.free(fields);
         for (fields, state_decl.fields) |*field, definition| field.* = .{ .name = definition.name };
         const counts = try allocator.alloc(u64, action_decl.constructors.len);
+        errdefer allocator.free(counts);
         @memset(counts, 0);
+        var target_memory: std.heap.ArenaAllocator = .init(allocator);
+        errdefer target_memory.deinit();
+        const targets = try premise.compile(module, target_memory.allocator(), machine, action_decl.constructors);
         return .{
             .module = module,
             .machine = machine,
             .allocator = allocator,
             .first_memory = .init(allocator),
+            .target_memory = target_memory,
+            .targets = targets,
             .actions = action_decl.constructors,
             .action_counts = counts,
             .fields = fields,
@@ -55,6 +64,7 @@ pub const Run = struct {
 
     pub fn deinit(self: *Run) void {
         self.first_memory.deinit();
+        self.target_memory.deinit();
         self.allocator.free(self.action_counts);
         self.allocator.free(self.fields);
         self.branches.deinit(self.allocator);
@@ -63,15 +73,29 @@ pub const Run = struct {
     /// Credit only after receiving a valid observation for the staged action.
     /// The verdict may still report a divergence. The observed value is used
     /// solely for variation and never becomes the model successor.
-    pub fn observe(self: *Run, action: ir.SymId, branches: []const eval.Branch, observation: codec.Observation) codec.Error!void {
+    pub fn observe(self: *Run, action: runtime.Value, pre_state: runtime.Value, branches: []const eval.Branch, observation: codec.Observation) codec.Error!void {
         const snapshot = switch (observation) {
             .accepted => |state| state,
             .rejected => |rejected| rejected.state,
             .host_crash => return,
         };
         const index = for (self.actions, 0..) |candidate, index| {
-            if (candidate.name == action) break index;
+            if (candidate.name == action.variant.name) break index;
         } else return error.InvalidValue;
+        var memory: std.heap.ArenaAllocator = .init(self.allocator);
+        defer memory.deinit();
+        const scratch = memory.allocator();
+        const statuses = try scratch.alloc(enum { miss, hit, unavailable }, self.targets.len);
+        for (self.targets, statuses) |target, *status| {
+            const hit = target.observe(self.module, scratch, pre_state, action) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    status.* = .unavailable;
+                    continue;
+                },
+            };
+            status.* = if (hit) .hit else .miss;
+        }
         try self.branches.ensureUnusedCapacity(self.allocator, branches.len);
         if (self.first == null) {
             if (snapshot) |state| {
@@ -82,10 +106,16 @@ pub const Run = struct {
 
         self.action_counts[index] +|= 1;
         for (branches) |branch| {
-            const hit = self.branches.getOrPutAssumeCapacity(.{ .action = action, .branch = branch });
+            const hit = self.branches.getOrPutAssumeCapacity(.{ .action = action.variant.name, .branch = branch });
             if (!hit.found_existing) hit.value_ptr.* = 0;
             hit.value_ptr.* +|= 1;
         }
+
+        for (self.targets, statuses) |*target, status| switch (status) {
+            .hit => target.count +|= 1,
+            .unavailable => target.unsupported = .evaluation_failed,
+            .miss => {},
+        };
 
         if (snapshot) |state| {
             self.snapshots +|= 1;
@@ -97,6 +127,10 @@ pub const Run = struct {
     }
 
     pub fn writeReport(self: *const Run, sources: []const Source, writer: *std.Io.Writer) codec.Error!void {
+        return self.writeReportRequired(sources, &.{}, writer);
+    }
+
+    pub fn writeReportRequired(self: *const Run, sources: []const Source, required: []const []const u8, writer: *std.Io.Writer) codec.Error!void {
         var json: std.json.Stringify = .{ .writer = writer };
         try json.beginObject();
         try json.objectField("ok");
@@ -146,6 +180,43 @@ pub const Run = struct {
             try json.endObject();
         }
         try json.endArray();
+        try json.objectField("targets");
+        try json.beginArray();
+        for (self.targets) |target| {
+            try json.write(.{
+                .name = self.module.interner.get(target.law.name),
+                .span = sourceSpan(sources, target.law.span),
+                .action = if (target.call) |call| self.actionName(call.action) else null,
+                .eligibility = if (target.unsupported != null) "unsupported" else "eligible",
+                .reason = target.unsupported,
+                .count = target.count,
+            });
+        }
+        try json.endArray();
+
+        var met = true;
+        try json.objectField("requirements");
+        try json.beginArray();
+        for (required) |name| {
+            const target = for (self.targets) |entry| {
+                if (std.mem.eql(u8, self.module.interner.get(entry.law.name), name)) break entry;
+            } else null;
+            const status: []const u8 = if (target) |entry|
+                if (entry.unsupported != null) "unsupported" else if (entry.count == 0) "unhit" else "hit"
+            else
+                "unknown";
+            met = met and std.mem.eql(u8, status, "hit");
+            try json.write(.{
+                .name = name,
+                .status = status,
+                .span = if (target) |entry| sourceSpan(sources, entry.law.span) else null,
+                .reason = if (target) |entry| entry.unsupported else null,
+                .count = if (target) |entry| entry.count else null,
+            });
+        }
+        try json.endArray();
+        try json.objectField("requirements_met");
+        try json.write(met);
         try json.endObject();
     }
 

@@ -40,6 +40,7 @@ pub const LawDecl = struct {
     name: SymId,
     binders: []const Param,
     proposition: PropId,
+    machine: ?SymId = null,
     invariant: ?Invariant = null,
     role: Role,
     span: ?Span = null,

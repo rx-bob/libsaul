@@ -139,6 +139,11 @@ enum {
 SaulCoverage* saul_coverage_start(SaulBundle* bundle, SaulBytes machine);
 SaulReplay* saul_replay_start_covered(SaulCoverage* run, uint32_t purpose);
 SaulBytes saul_coverage_report(SaulCoverage* run);
+/* required_json is an array of law names. The report lists each requirement
+ * with status hit, unhit, unsupported, or unknown. requirements_met is true
+ * when all requirements hit. An unhit requirement is not a native error.
+ */
+SaulBytes saul_coverage_report_required(SaulCoverage* run, SaulBytes required_json);
 void saul_coverage_free(SaulCoverage* run);
 
 SaulShrinker* saul_shrinker_start(SaulBundle* bundle, SaulBytes machine, SaulBytes failing_trace_json);

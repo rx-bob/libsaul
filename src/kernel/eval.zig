@@ -73,6 +73,13 @@ pub const Evaluator = struct {
         return self.proposition(id, &scope);
     }
 
+    pub fn evaluate(self: *Evaluator, id: ir.ExprId, bindings: []const Binding) Error!Value {
+        var scope: std.ArrayList(Binding) = .empty;
+        defer scope.deinit(self.allocator);
+        try scope.appendSlice(self.allocator, bindings);
+        return self.expression(id, &scope);
+    }
+
     fn enter(self: *Evaluator) Error!void {
         if (self.fuel == 0 or self.depth == 512) return error.EvaluationLimit;
         self.fuel -= 1;

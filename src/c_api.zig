@@ -221,6 +221,28 @@ export fn saul_coverage_report(run_ptr: ?*SaulCoverage) callconv(.c) SaulBytes {
     return SaulBytes.from(out.toOwnedSlice() catch |err| return diagnostic(err));
 }
 
+export fn saul_coverage_report_required(run_ptr: ?*SaulCoverage, required_json: SaulBytes) callconv(.c) SaulBytes {
+    const run = run_ptr orelse return diagnostic(error.InvalidCoverage);
+    const input = required_json.slice() orelse return diagnostic(error.InvalidBytes);
+    const handle = run.owner;
+    handle.acquire();
+    defer handle.lock.unlock();
+    var memory = std.heap.ArenaAllocator.init(allocator);
+    defer memory.deinit();
+    const scratch = memory.allocator();
+    const requirements = codec.parse(scratch, input) catch |err| return diagnostic(err);
+    if (requirements != .array) return diagnostic(error.InvalidValue);
+    const names = scratch.alloc([]const u8, requirements.array.items.len) catch |err| return diagnostic(err);
+    for (requirements.array.items, names) |entry, *name| {
+        if (entry != .string) return diagnostic(error.InvalidValue);
+        name.* = entry.string;
+    }
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    run.run.writeReportRequired(handle.bundle.sources, names, &out.writer) catch |err| return diagnostic(err);
+    return SaulBytes.from(out.toOwnedSlice() catch |err| return diagnostic(err));
+}
+
 export fn saul_coverage_free(run_ptr: ?*SaulCoverage) callconv(.c) void {
     const run = run_ptr orelse return;
     if (run.refs.fetchSub(1, .acq_rel) == 1) {

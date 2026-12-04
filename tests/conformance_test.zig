@@ -750,3 +750,83 @@ test "typed nested rejection results round-trip the hidden successor" {
     try codec.writeValue(&json, &bundle.module, scratch, decoded);
     try testing.expectEqualStrings(wire, output.written());
 }
+
+test "coverage requires the complete premise and the same action arguments" {
+    const source =
+        "machine Cover\n" ++
+        "  field frozen: Bool\n" ++
+        "  init()\n" ++
+        "  action freeze()\n" ++
+        "  action withdraw(from: Nat, to: Nat)\n" ++
+        "  law :nested do |acc: Cover, amt: Nat|\n" ++
+        "    implies acc.frozen, implies amt > 0, acc.withdraw(amt, amt).rejected?\n" ++
+        "  end\n" ++
+        "  law :fixed_topic do |acc: Cover|\n" ++
+        "    implies acc.frozen, acc.withdraw(1, 1).rejected?\n" ++
+        "  end\n" ++
+        "  law :ungrounded do |acc: Cover, extra: Bool|\n" ++
+        "    implies extra, acc.withdraw(1, 1).rejected?\n" ++
+        "  end\n" ++
+        "end\n" ++
+        "implement Cover\n" ++
+        "  def init() : StepResult(Cover)\n" ++
+        "    StepResult.accepted(Cover.new(frozen: false))\n" ++
+        "  end\n" ++
+        "  on freeze() do\n" ++
+        "    self.with(frozen: true)\n" ++
+        "  end\n" ++
+        "  on withdraw(from: Nat, to: Nat) do\n" ++
+        "    reject :declined\n" ++
+        "  end\n" ++
+        "end\n" ++
+        "proof :nested do |acc, amt|\n  qed\nend\n" ++
+        "proof :fixed_topic do |acc|\n  qed\nend\n" ++
+        "proof :ungrounded do |acc, extra|\n  qed\nend\n";
+    var bundle = try Bundle.compileSingle(testing.allocator, "coverage.saul", source);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    var run = try saul.conformance.coverage.Run.init(&bundle.module, testing.allocator, "Cover");
+    defer run.deinit();
+    var replay = try saul.conformance.replay.Session.startCovered(&bundle.module, testing.allocator, &run, .normal);
+    defer replay.deinit();
+    const unfrozen = "{\"status\":\"accepted\",\"state\":{\"frozen\":false}}";
+    const frozen = "{\"status\":\"accepted\",\"state\":{\"frozen\":true}}";
+    const rejected = "{\"status\":\"rejected\",\"reason\":\"declined\",\"state\":{\"frozen\":true}}";
+    try replay.begin(.init, "[]");
+    try expectReplayKind(&replay, .init, unfrozen, "matched");
+    try replay.begin(.action, "{\"name\":\"freeze\",\"args\":[]}");
+    try expectReplayKind(&replay, .action, frozen, "matched");
+
+    for ([_][]const u8{
+        "{\"name\":\"withdraw\",\"args\":[1,2]}",
+        "{\"name\":\"withdraw\",\"args\":[0,0]}",
+    }) |action| {
+        try replay.begin(.action, action);
+        try expectReplayKind(&replay, .action, rejected, "matched");
+    }
+    try testing.expectEqual(0, run.targets[0].count);
+    try testing.expectEqual(0, run.targets[1].count);
+    try replay.begin(.action, "{\"name\":\"withdraw\",\"args\":[2,2]}");
+    try expectReplayKind(&replay, .action, rejected, "matched");
+    try testing.expectEqual(1, run.targets[0].count);
+    try testing.expectEqual(0, run.targets[1].count);
+    try replay.begin(.action, "{\"name\":\"withdraw\",\"args\":[1,1]}");
+    try expectReplayKind(&replay, .action, rejected, "matched");
+    try testing.expectEqual(2, run.targets[0].count);
+    try testing.expectEqual(1, run.targets[1].count);
+    try testing.expectEqual(.ungrounded_binder, run.targets[2].unsupported);
+    try testing.expect(!run.fields[0].varied);
+
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    try run.writeReportRequired(bundle.sources, &.{ "nested", "ungrounded", "missing" }, &output.writer);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const report = try codec.parse(arena.allocator(), output.written());
+    const requirements = (try codec.field(report, "requirements")).array.items;
+    try testing.expectEqualStrings("hit", (try codec.field(requirements[0], "status")).string);
+    try testing.expectEqualStrings("coverage.saul", (try codec.field(try codec.field(requirements[0], "span"), "source")).string);
+    try testing.expectEqualStrings("unsupported", (try codec.field(requirements[1], "status")).string);
+    try testing.expectEqualStrings("unknown", (try codec.field(requirements[2], "status")).string);
+    try testing.expectEqual(false, (try codec.field(report, "requirements_met")).bool);
+}

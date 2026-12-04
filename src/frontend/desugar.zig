@@ -465,7 +465,7 @@ pub const Desugarer = struct {
             } else if (child.kind == .block) body_id = child_id;
         }
         const prop = if (body_id) |body| try context.lowerPropBlock(body) else try self.module.addProposition(.{ .term_bool = try self.module.addExpression(.{ .boolean = true }) });
-        try self.module.addLaw(.{ .name = try self.symbolName(node.name), .binders = try binders.toOwnedSlice(self.module.allocator()), .proposition = prop, .role = self.role, .span = node.span });
+        try self.module.addLaw(.{ .name = try self.symbolName(node.name), .binders = try binders.toOwnedSlice(self.module.allocator()), .proposition = prop, .machine = if (machine_name) |name| try self.module.intern(name) else null, .role = self.role, .span = node.span });
     }
 
     fn lowerInvariant(self: *Desugarer, id: NodeId, machine_name: []const u8) anyerror!void {

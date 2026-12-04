@@ -307,7 +307,7 @@ pub const Session = struct {
         errdefer self.allocator.free(bytes);
         if (self.purpose == .normal) {
             if (self.coverage_run) |run| {
-                if (pending.action) |action| try run.observe(action, branches, observation);
+                if (pending.action_value) |action| try run.observe(action, self.state.?, branches, observation);
             }
         }
 
