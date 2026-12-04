@@ -757,7 +757,8 @@ pub const Parser = struct {
     fn parsePrefixImplies(self: *Parser) !NodeId {
         const start = self.advance();
         const lhs = try self.parseExpression(2);
-        if (self.current.kind == .comma) _ = self.advance() else try self.errorAt(self.current.span, "expected ',' after implies premise");
+        _ = try self.expect(.comma, "expected ',' after implies premise");
+        self.skipNewlines();
         const rhs = try self.parseExpression(1);
         return self.node(.binary, self.join(start.span, self.ast.get(rhs).span), "", "implies", &.{ lhs, rhs });
     }

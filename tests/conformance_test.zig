@@ -1673,36 +1673,106 @@ fn expectRouterTransitions(proof_path: []const u8, proof_source: []const u8) !vo
     try testing.expect(try saul.verify(&bundle, testing.io));
     var replay = try saul.conformance.replay.Session.start(&bundle.module, testing.allocator, "ProviderQuotaRouter");
     defer replay.deinit();
-    const first = "{\"$variant\":\"some\",\"$args\":[{\"$variant\":\"first\",\"$args\":[]}]}";
-    const second = "{\"$variant\":\"some\",\"$args\":[{\"$variant\":\"second\",\"$args\":[]}]}";
-    const none = "{\"$variant\":\"none\",\"$args\":[]}";
-    const before = "{\"t1\":" ++ first ++ ",\"t2\":" ++ second ++ ",\"t3\":" ++ none ++ "}";
-    const after = "{\"t1\":" ++ second ++ ",\"t2\":" ++ second ++ ",\"t3\":" ++ none ++ "}";
-    const t1 = "{\"$variant\":\"t1\",\"$args\":[]}";
-    const second_account = "{\"$variant\":\"second\",\"$args\":[]}";
-
-    try replay.begin(.init, "[]");
-    try expectReplayKind(&replay, .init, "{\"status\":\"accepted\",\"state\":{\"primary\":" ++ before ++ ",\"reverse\":" ++ before ++ "}}", "matched");
-    try testing.expectError(error.InvalidValue, replay.begin(.action, "{\"name\":\"route\",\"args\":[" ++ t1 ++ ",{}]}"));
-    for (0..7) |day| {
-        const advance = try replay.applyEnvironment("{\"name\":\"advance_day\",\"args\":[]}");
-        defer testing.allocator.free(advance);
-        if (day == 0) {
-            const external = try replay.applyEnvironment("{\"name\":\"external_query\",\"args\":[" ++ second_account ++ "," ++ t1 ++ "]}");
-            testing.allocator.free(external);
-        }
-    }
-    try replay.begin(.action, "{\"name\":\"route\",\"args\":[" ++ t1 ++ "]}");
+    try prepareRouterExpiry(&replay);
+    try testing.expectError(error.InvalidValue, replay.begin(.action, "{\"name\":\"route\",\"args\":[" ++ router_t1 ++ ",{}]}"));
+    try replay.begin(.action, "{\"name\":\"route\",\"args\":[" ++ router_t1 ++ "]}");
     const first_ttl = try replay.readWorld("first_ttl");
     defer testing.allocator.free(first_ttl);
     try testing.expectEqualStrings("{\"ok\":true,\"value\":{\"t1\":0,\"t2\":0,\"t3\":0}}", first_ttl);
     const first_used = try replay.readWorld("first_used");
     defer testing.allocator.free(first_used);
     try testing.expectEqualStrings("{\"ok\":true,\"value\":29}", first_used);
-    const effect = try replay.callEffect("{\"name\":\"provider_query\",\"args\":[" ++ second_account ++ "," ++ t1 ++ "]}");
+    const effect = try replay.callEffect("{\"name\":\"provider_query\",\"args\":[" ++ router_second ++ "," ++ router_t1 ++ "]}");
     defer testing.allocator.free(effect);
     try expectContains(effect, "\"$variant\":\"ok\",\"$args\":[0]");
-    try expectReplayKind(&replay, .action, "{\"status\":\"accepted\",\"state\":{\"primary\":" ++ after ++ ",\"reverse\":" ++ after ++ "}}", "matched");
+    try expectReplayKind(&replay, .action, routerAccepted(router_rerouted), "matched");
+}
+
+const router_first = "{\"$variant\":\"first\",\"$args\":[]}";
+const router_second = "{\"$variant\":\"second\",\"$args\":[]}";
+const router_t1 = "{\"$variant\":\"t1\",\"$args\":[]}";
+const router_some_first = "{\"$variant\":\"some\",\"$args\":[" ++ router_first ++ "]}";
+const router_some_second = "{\"$variant\":\"some\",\"$args\":[" ++ router_second ++ "]}";
+const router_none = "{\"$variant\":\"none\",\"$args\":[]}";
+const router_before = "{\"t1\":" ++ router_some_first ++ ",\"t2\":" ++ router_some_second ++ ",\"t3\":" ++ router_none ++ "}";
+const router_rerouted = "{\"t1\":" ++ router_some_second ++ ",\"t2\":" ++ router_some_second ++ ",\"t3\":" ++ router_none ++ "}";
+
+fn routerAccepted(comptime index: []const u8) []const u8 {
+    return "{\"status\":\"accepted\",\"state\":{\"primary\":" ++ index ++ ",\"reverse\":" ++ index ++ "}}";
+}
+
+fn prepareRouterExpiry(replay: *saul.conformance.replay.Session) !void {
+    try replay.begin(.init, "[]");
+    try expectReplayKind(replay, .init, routerAccepted(router_before), "matched");
+    for (0..7) |day| {
+        const advance = try replay.applyEnvironment("{\"name\":\"advance_day\",\"args\":[]}");
+        testing.allocator.free(advance);
+        if (day == 0) {
+            const external = try replay.applyEnvironment("{\"name\":\"external_query\",\"args\":[" ++ router_second ++ "," ++ router_t1 ++ "]}");
+            testing.allocator.free(external);
+        }
+    }
+}
+
+test "router multiline implies preserves observed expiry coverage" {
+    const router_laws = @embedFile("fixtures/ProviderQuotaRouter.laws.saul");
+    const router_proof = @embedFile("fixtures/ProviderQuotaRouter.proof.saul");
+    const premises = [_][]const u8{
+        "implies router.primary.lookup(topic) == Option.some(Account.first),",
+        "implies world.first_ttl.lookup(topic) == 0,",
+        "implies world.second_owned,",
+        "implies world.second_ttl.lookup(topic) > 0,",
+        "case router.route(topic, world)",
+    };
+    const original = try std.mem.join(testing.allocator, " ", &premises);
+    defer testing.allocator.free(original);
+    const multiline = try std.mem.join(testing.allocator, "\n      ", &premises);
+    defer testing.allocator.free(multiline);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, router_laws, original));
+    const formatted_laws = try std.mem.replaceOwned(u8, testing.allocator, router_laws, original, multiline);
+    defer testing.allocator.free(formatted_laws);
+
+    for ([_][]const u8{ router_laws, formatted_laws }) |source| {
+        var bundle = try Bundle.compile(testing.allocator, "ProviderQuotaRouter.laws.saul", source, "ProviderQuotaRouter.proof.saul", router_proof);
+        defer bundle.deinit();
+        try expectCompiled(&bundle);
+        try testing.expect(try saul.verify(&bundle, testing.io));
+        const cases = [_]struct { topic: []const u8, observed: []const u8, hits: u64 }{
+            .{ .topic = router_t1, .observed = routerAccepted(router_rerouted), .hits = 1 },
+            .{
+                .topic = "{\"$variant\":\"t3\",\"$args\":[]}",
+                .observed = routerAccepted("{\"t1\":" ++ router_some_first ++ ",\"t2\":" ++ router_some_second ++ ",\"t3\":" ++ router_some_second ++ "}"),
+                .hits = 0,
+            },
+        };
+        for (cases) |case| {
+            var coverage = try saul.conformance.coverage.Run.init(&bundle.module, testing.allocator, "ProviderQuotaRouter");
+            defer coverage.deinit();
+            var replay = try saul.conformance.replay.Session.startCovered(&bundle.module, testing.allocator, &coverage, .witness);
+            defer replay.deinit();
+            try prepareRouterExpiry(&replay);
+            // Both inputs use the second provider. Keep the first at quota so
+            // the distinct topic takes a deterministic route as well.
+            const fill = try replay.applyEnvironment("{\"name\":\"fill_account\",\"args\":[" ++ router_first ++ "]}");
+            testing.allocator.free(fill);
+            const action = try std.fmt.allocPrint(testing.allocator, "{{\"name\":\"route\",\"args\":[{s}]}}", .{case.topic});
+            defer testing.allocator.free(action);
+            try replay.begin(.action, action);
+            const effect = try std.fmt.allocPrint(testing.allocator, "{{\"name\":\"provider_query\",\"args\":[{s},{s}]}}", .{ router_second, case.topic });
+            defer testing.allocator.free(effect);
+            const result = try replay.callEffect(effect);
+            testing.allocator.free(result);
+            try expectReplayKind(&replay, .action, case.observed, "matched");
+
+            for (coverage.targets) |target| {
+                if (!std.mem.eql(u8, "reroutes_after_expiry", bundle.module.interner.get(target.law.name))) continue;
+                try testing.expectEqual(@as(usize, 4), target.premises.len);
+                try testing.expectEqual(null, target.unsupported);
+                try testing.expectEqual(case.hits, target.count);
+                break;
+            } else return error.MissingExpiryTarget;
+        }
+    }
 }
 
 test "coverage only grounds bounded law parameters with in-range raw action inputs" {

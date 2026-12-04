@@ -190,3 +190,53 @@ test "call argument newlines diagnose missing delimiters and reject semicolons" 
         try std.testing.expectEqualStrings(case.offending, source[diagnostic.span.start..diagnostic.span.end]);
     }
 }
+
+test "prefix implies keeps premise order and ends before the next statement" {
+    const source =
+        \\def sample() : Bool
+        \\  implies first,
+        \\    implies second,
+        \\      case result
+        \\      when yes then true
+        \\      else false
+        \\      end
+        \\  true
+        \\end
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = parser_mod.Parser.init(arena.allocator(), source_id, source);
+    const ast = try parser.parse();
+    try std.testing.expectEqual(@as(usize, 0), ast.errors.items.len);
+    const definition = ast.child(ast.root, 0).?;
+    const children = ast.childIds(definition);
+    const body = children[children.len - 1];
+    try std.testing.expectEqual(@as(usize, 2), ast.childIds(body).len);
+
+    var expr = ast.child(ast.child(body, 0).?, 0).?;
+    for ([_][]const u8{ "first", "second" }) |premise| {
+        try std.testing.expectEqual(ast_mod.Kind.binary, ast.get(expr).kind);
+        try std.testing.expectEqualStrings("implies", ast.get(expr).op);
+        try std.testing.expectEqualStrings(premise, ast.get(ast.child(expr, 0).?).name);
+        expr = ast.child(expr, 1).?;
+    }
+    try std.testing.expectEqual(ast_mod.Kind.case_expr, ast.get(expr).kind);
+}
+
+test "prefix implies requires its separator and a consequent" {
+    const cases = [_]struct { body: []const u8, message: []const u8, offending: []const u8 }{
+        .{ .body = "implies first second\nend\n", .message = "expected ',' after implies premise", .offending = "second" },
+        .{ .body = "implies first,\nend\n", .message = "expected expression", .offending = "end" },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const source = try std.mem.concat(arena.allocator(), u8, &.{ "def sample() : Bool\n  ", case.body });
+        var parser = parser_mod.Parser.init(arena.allocator(), source_id, source);
+        const ast = try parser.parse();
+        try std.testing.expect(ast.errors.items.len > 0);
+        const diagnostic = ast.errors.items[0];
+        try std.testing.expectEqualStrings(case.message, diagnostic.message);
+        try std.testing.expectEqualStrings(case.offending, source[diagnostic.span.start..diagnostic.span.end]);
+    }
+}
