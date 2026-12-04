@@ -97,7 +97,8 @@ pub const Desugarer = struct {
             if (child.kind == .type_name) continue;
             if (kind == .record) {
                 if (child.kind != .param) continue;
-                try fields.append(allocator, .{ .name = try self.module.intern(child.name), .ty = try self.resolveType(child_id, &local_params) });
+                const field_type = self.ast.child(child_id, 0) orelse continue;
+                try fields.append(allocator, .{ .name = try self.module.intern(child.name), .ty = try self.resolveType(field_type, &local_params) });
             } else if (child.kind == .variant_decl) {
                 var ctor_fields: std.ArrayListUnmanaged(core.Field) = .empty;
                 for (self.ast.childIds(child_id)) |param_id| {

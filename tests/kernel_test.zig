@@ -241,3 +241,25 @@ test "proved invariant does not imply its predicate for arbitrary records" {
     const failed_law = bundle.module.laws.items[diagnostic.failed_law.?];
     try testing.expectEqualStrings("arbitrary_positive", bundle.module.interner.get(failed_law.name));
 }
+
+test "projection simplifies a field shared by conditional record branches" {
+    const source =
+        \\record Entry
+        \\  flag: Bool
+        \\  amount: Nat
+        \\end
+        \\def update(entry: Entry, choose: Bool) : Entry
+        \\  if choose then entry.with(amount: 1) else entry.with(amount: 2) end
+        \\end
+        \\law :preserves_flag do |entry: Entry, choose: Bool|
+        \\  update(entry, choose).flag == entry.flag
+        \\end
+        \\proof :preserves_flag do |entry, choose|
+        \\  qed
+        \\end
+        \\
+    ;
+    var bundle = try Bundle.compileSingle(testing.allocator, "projection.saul", source);
+    defer bundle.deinit();
+    try verify(&bundle, true);
+}

@@ -95,6 +95,23 @@ pub const Context = struct {
         return self.allocTerm(.{ .ctor = .{ .name = name, .args = try self.allocator.dupe(*Term, args) } });
     }
     pub fn makeField(self: *Context, base: *Term, name: core.SymId) std.mem.Allocator.Error!*Term {
+        return self.projectField(base, name, 0);
+    }
+
+    fn projectField(self: *Context, base: *Term, name: core.SymId, depth: usize) std.mem.Allocator.Error!*Term {
+        switch (base.*) {
+            .record => |fields| for (fields) |field| {
+                if (field.name == name) return field.value;
+            },
+            .conditional => |branch| if (depth < 128 and self.proof_budget != 0) {
+                self.proof_budget -= 1;
+                const yes = try self.projectField(branch.yes, name, depth + 1);
+                const no = try self.projectField(branch.no, name, depth + 1);
+                if (yes == no or termEql(yes.*, no.*)) return yes;
+                return self.allocTerm(.{ .conditional = .{ .condition = branch.condition, .yes = yes, .no = no } });
+            },
+            else => {},
+        }
         return self.allocTerm(.{ .field = .{ .base = base, .name = name } });
     }
     pub fn makeTruth(self: *Context, value: bool) std.mem.Allocator.Error!*Formula { return self.allocFormula(.{ .truth = value }); }
@@ -171,10 +188,7 @@ pub const Context = struct {
             },
             .field_get => |node| {
                 const base = try self.normalizeExpr(node.base, calls, depth + 1);
-                if (base.* == .record) {
-                    for (base.record) |field| if (field.name == node.field) return field.value;
-                }
-                return self.allocTerm(.{ .field = .{ .base = base, .name = node.field } });
+                return self.projectField(base, node.field, depth + 1);
             },
             .let_bind => |node| {
                 const value = try self.normalizeExpr(node.value, calls, depth + 1);
@@ -601,8 +615,7 @@ pub const Context = struct {
             },
             .field => |node| {
                 const base = try self.resolveTerm(node.base, depth + 1);
-                if (base.* == .record) for (base.record) |field| if (field.name == node.name) return field.value;
-                return if (base != node.base) self.allocTerm(.{ .field = .{ .base = base, .name = node.name } }) else term;
+                return if (base != node.base) self.projectField(base, node.name, depth + 1) else term;
             },
             .call => |node| {
                 const args = try self.allocator.alloc(*Term, node.args.len);
