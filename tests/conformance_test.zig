@@ -1422,8 +1422,7 @@ test "bounded destinations require a proof and account for guard scope" {
         "    guard raw <= 30, :capacity_out_of_range\n    raw = 31\n    self.with(capacity: raw)",
         "    guard raw <= 30, :capacity_out_of_range\n    self.with(capacity: raw + 1)",
     }) |body| {
-        const source = try std.mem.replaceOwned(u8, testing.allocator, bounded_proof,
-            "    guard raw <= 30, :capacity_out_of_range\n    self.with(capacity: raw)", body);
+        const source = try std.mem.replaceOwned(u8, testing.allocator, bounded_proof, "    guard raw <= 30, :capacity_out_of_range\n    self.with(capacity: raw)", body);
         defer testing.allocator.free(source);
         var invalid = try Bundle.compile(testing.allocator, "LAWS", bounded_laws, "PROOF", source);
         defer invalid.deinit();
@@ -1507,8 +1506,7 @@ test "bounded trace sampling favors endpoints and shrinking stays inside lower b
     }
     for (lower, upper) |low, high| try testing.expect(low and high);
 
-    var shrinker = try ShrinkSession.start(&bundle.module, testing.allocator, "BoundedQuota",
-        "{\"init_args\":" ++ bounded_init ++ ",\"steps\":[]}");
+    var shrinker = try ShrinkSession.start(&bundle.module, testing.allocator, "BoundedQuota", "{\"init_args\":" ++ bounded_init ++ ",\"steps\":[]}");
     defer shrinker.deinit();
     const minima = [_]i128{ 0, 2, 0, -2 };
     for (minima, 0..) |minimum, index| {
@@ -1557,10 +1555,8 @@ test "full-width signed and natural endpoints remain exact during replay and shr
     try testing.expectError(error.NumericOutOfBounds, replay.begin(.init, "[-9223372036854775809,18446744073709551615]"));
     try testing.expectError(error.NumericOutOfBounds, replay.begin(.init, "[-9223372036854775808,18446744073709551616]"));
     try replay.begin(.init, "[-9223372036854775808,18446744073709551615]");
-    try expectReplayKind(&replay, .init,
-        "{\"status\":\"accepted\",\"state\":{\"signed\":-9223372036854775808,\"natural\":18446744073709551615}}", "matched");
-    var shrinker = try ShrinkSession.start(&bundle.module, testing.allocator, "Extremes",
-        "{\"init_args\":[-9223372036854775808,18446744073709551615],\"steps\":[]}");
+    try expectReplayKind(&replay, .init, "{\"status\":\"accepted\",\"state\":{\"signed\":-9223372036854775808,\"natural\":18446744073709551615}}", "matched");
+    var shrinker = try ShrinkSession.start(&bundle.module, testing.allocator, "Extremes", "{\"init_args\":[-9223372036854775808,18446744073709551615],\"steps\":[]}");
     defer shrinker.deinit();
     const first = (try shrinker.next()).?;
     try testing.expect(std.mem.indexOf(u8, first, "[-9223372036854775806,18446744073709551615]") != null);
@@ -1600,9 +1596,42 @@ test "coverage witnesses enumerate bounded initialization and action endpoints" 
     defer run.deinit();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    try saul.conformance.witness.writeSearch(&run, bundle.sources, testing.allocator, &.{"boundary_hit"},
-        .{ .depth = 1, .states = 8, .inputs = 2 }, &output.writer);
+    try saul.conformance.witness.writeSearch(&run, bundle.sources, testing.allocator, &.{"boundary_hit"}, .{ .depth = 1, .states = 8, .inputs = 2 }, &output.writer);
     try expectContains(output.written(), "\"status\":\"found\"");
     try expectContains(output.written(), "\"init_args\":[9]");
     try expectContains(output.written(), "\"args\":[-2]");
+}
+
+test "router actions use the live pre-effect world and reject supplied projections" {
+    const laws_source = @embedFile("fixtures/ProviderQuotaRouter.laws.saul");
+    const proof_source = @embedFile("fixtures/ProviderQuotaRouter.proof.saul");
+    var bundle = try Bundle.compile(testing.allocator, "ProviderQuotaRouter.laws.saul", laws_source, "ProviderQuotaRouter.proof.saul", proof_source);
+    defer bundle.deinit();
+    try testing.expect(try saul.verify(&bundle, testing.io));
+    var replay = try saul.conformance.replay.Session.start(&bundle.module, testing.allocator, "ProviderQuotaRouter");
+    defer replay.deinit();
+    const first = "{\"$variant\":\"some\",\"$args\":[{\"$variant\":\"first\",\"$args\":[]}]}";
+    const second = "{\"$variant\":\"some\",\"$args\":[{\"$variant\":\"second\",\"$args\":[]}]}";
+    const none = "{\"$variant\":\"none\",\"$args\":[]}";
+    const before = "{\"t1\":" ++ first ++ ",\"t2\":" ++ second ++ ",\"t3\":" ++ none ++ "}";
+    const after = "{\"t1\":" ++ second ++ ",\"t2\":" ++ second ++ ",\"t3\":" ++ none ++ "}";
+    const t1 = "{\"$variant\":\"t1\",\"$args\":[]}";
+    const second_account = "{\"$variant\":\"second\",\"$args\":[]}";
+
+    try replay.begin(.init, "[]");
+    try expectReplayKind(&replay, .init, "{\"status\":\"accepted\",\"state\":{\"primary\":" ++ before ++ ",\"reverse\":" ++ before ++ "}}", "matched");
+    try testing.expectError(error.InvalidValue, replay.begin(.action, "{\"name\":\"route\",\"args\":[" ++ t1 ++ ",{}]}"));
+    for (0..7) |day| {
+        const advance = try replay.applyEnvironment("{\"name\":\"advance_day\",\"args\":[]}");
+        defer testing.allocator.free(advance);
+        if (day == 0) {
+            const external = try replay.applyEnvironment("{\"name\":\"external_query\",\"args\":[" ++ second_account ++ "," ++ t1 ++ "]}");
+            testing.allocator.free(external);
+        }
+    }
+    try replay.begin(.action, "{\"name\":\"route\",\"args\":[" ++ t1 ++ "]}");
+    const effect = try replay.callEffect("{\"name\":\"provider_query\",\"args\":[" ++ second_account ++ "," ++ t1 ++ "]}");
+    defer testing.allocator.free(effect);
+    try expectContains(effect, "\"$variant\":\"ok\",\"$args\":[0]");
+    try expectReplayKind(&replay, .action, "{\"status\":\"accepted\",\"state\":{\"primary\":" ++ after ++ ",\"reverse\":" ++ after ++ "}}", "matched");
 }

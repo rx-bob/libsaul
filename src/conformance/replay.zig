@@ -247,7 +247,13 @@ pub const Session = struct {
         const result = switch (operation) {
             .init => try evaluator.call(self.machine.init_fn, try codec.decodeArgs(self.module, scratch, self.machine, json)),
             .action => result: {
-                const action = try codec.decodeAction(self.module, scratch, self.machine, json);
+                const action_input = try codec.decodeAction(self.module, scratch, self.machine, json);
+                const projected = try codec.bindWorld(self.module, scratch, self.machine, action_input, self.world_state);
+                // Effect calls replace live world storage while the action is open.
+                const action = if (projected.variant.args.len == action_input.variant.args.len)
+                    projected
+                else
+                    try projected.clone(&memory);
                 action_name = action.variant.name;
                 action_value = action;
                 for (self.module.monitors.items) |monitor| {

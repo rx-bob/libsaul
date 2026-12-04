@@ -80,6 +80,13 @@ SaulBytes saul_machine_generate_traces(
  * rejected action must report state, which must match the declared rejected
  * successor or the pre-action state when no successor is declared.
  *
+ * A service action's trailing parameter named world and typed as its
+ * associated world record is supplied by the session from the live world
+ * at begin-action. JSON args, generated machine schemas, and trace inputs
+ * omit it. Supplying an extra argument is an error. The deterministic
+ * saul_machine_step API returns LiveWorldRequired for these actions.
+
+ *
  * Finish returns an object with ok:true, kind, action ("init" during
  * initialization), field_path, expected and actual. Field path is an array of
  * field names and argument indices. Kind is matched, status_mismatch,

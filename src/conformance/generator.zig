@@ -1,6 +1,7 @@
 const std = @import("std");
 const ir = @import("../ir/core.zig");
 const eval = @import("../kernel/eval.zig");
+const effects = @import("effects.zig");
 const codec = @import("json_codec.zig");
 const runtime = @import("../kernel/value.zig");
 const Value = runtime.Value;
@@ -57,14 +58,10 @@ pub fn generateTrace(module: *const ir.CoreModule, allocator: std.mem.Allocator,
             return .{ .init_args = init_args, .init_result = result, .steps = steps[0..index] };
         };
         const environment = input.environment;
-        const pre_state = if (environment) world_state.? else state;
         const value = input.action;
-        const function = if (environment) world_info.?.step_fn else info.step_fn;
-        const expected = try codec.outcome(module, try evaluator.call(function, &.{ pre_state, value }));
+        const expected = try transition(module, &evaluator, info, world_info, state, &world_state, input);
         step.* = .{ .action = value, .expected = expected, .environment = environment };
-        if (expected.successor()) |successor| {
-            if (environment) world_state = successor else state = successor;
-        }
+        if (!environment) state = expected.successor() orelse state;
     }
     return .{ .init_args = init_args, .init_result = result, .steps = steps };
 }
@@ -81,7 +78,8 @@ pub fn nextInput(
     boundaries: *std.ArrayList(Value),
 ) codec.Error!?ActionInput {
     const actions = try codec.actionConstructors(module, info);
-    const environment_actions = if (codec.world(module, info)) |world| try codec.actionConstructors(module, world) else &.{};
+    const world_info = codec.world(module, info);
+    const environment_actions = if (world_info) |world| try codec.actionConstructors(module, world) else &.{};
     const count = actions.len + environment_actions.len;
     if (count == 0) return null;
     const index = random.uintLessThan(usize, count);
@@ -90,8 +88,10 @@ pub fn nextInput(
     boundaries.clearRetainingCapacity();
     try collectNumeric(allocator, pre_state, boundaries);
     const action = if (environment) environment_actions[index - actions.len] else actions[index];
-    const args = try allocator.alloc(Value, action.fields.len);
-    for (action.fields, args) |entry, *arg| {
+    const target = if (environment) world_info.? else info;
+    const fields = codec.wireFields(module, target, action.fields);
+    const args = try allocator.alloc(Value, fields.len);
+    for (fields, args) |entry, *arg| {
         arg.* = try sample(module, allocator, random, .{ .id = entry.ty }, boundaries.items, 0);
     }
     return .{ .action = .{ .variant = .{ .name = action.name, .args = args } }, .environment = environment };
@@ -284,13 +284,25 @@ pub fn simulate(module: *const ir.CoreModule, allocator: std.mem.Allocator, info
         const environment = for (env_actions) |constructor| {
             if (constructor.name == action.variant.name) break true;
         } else false;
-        const function = if (environment) world_info.?.step_fn else info.step_fn;
-        const pre_state = if (environment) world_state.? else state;
-        const result = try codec.outcome(module, try evaluator.call(function, &.{ pre_state, action }));
+        const result = try transition(module, &evaluator, info, world_info, state, &world_state, .{ .action = action, .environment = environment });
         step.* = .{ .action = action, .expected = result, .environment = environment };
-        if (result.successor()) |successor| {
-            if (environment) world_state = successor else state = successor;
-        }
+        if (!environment) state = result.successor() orelse state;
     }
     return .{ .init_args = init_args, .init_result = init_result, .steps = steps };
+}
+
+fn transition(module: *const ir.CoreModule, evaluator: *eval.Evaluator, service: ir.MachineMetadata, world_info: ?ir.MachineMetadata, service_state: Value, world_state: *?Value, input: ActionInput) codec.Error!codec.Outcome {
+    const target = if (input.environment) world_info orelse return error.InvalidValue else service;
+    const before = if (input.environment) world_state.* orelse return error.InvalidValue else service_state;
+    const projected = try codec.bindWorld(module, evaluator.allocator, target, input.action, world_state.*);
+    var required: std.ArrayList(eval.ExpectedEffect) = .empty;
+    evaluator.expected_effects = if (!input.environment and world_state.* != null) &required else null;
+    defer evaluator.expected_effects = null;
+    const outcome = try codec.outcome(module, try evaluator.call(target.step_fn, &.{ before, projected }));
+    if (input.environment) {
+        world_state.* = outcome.successor() orelse before;
+    } else if (world_state.*) |world| {
+        world_state.* = try effects.forecastWorld(module, evaluator, service.name, world, required.items);
+    }
+    return outcome;
 }

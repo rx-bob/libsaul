@@ -17,7 +17,7 @@ pub const Outcome = union(enum) {
 };
 pub const Step = struct { action: Value, expected: Outcome, environment: bool = false };
 pub const Trace = struct { init_args: []const Value, init_result: Outcome, steps: []const Step };
-pub const Error = eval.Error || error{ InvalidJson, UnknownMachine, InvalidValue, InvalidOutcome, MissingMapKey, UnknownMapKey, WriteFailed };
+pub const Error = eval.Error || error{ InvalidJson, UnknownMachine, InvalidValue, InvalidOutcome, LiveWorldRequired, MissingMapKey, UnknownMapKey, WriteFailed };
 
 pub fn machine(module: *const ir.CoreModule, name: []const u8) Error!ir.MachineMetadata {
     for (module.machines.items) |entry| {
@@ -46,6 +46,29 @@ pub fn actionConstructors(module: *const ir.CoreModule, info: ir.MachineMetadata
     return module.type_decls.items[node.decl orelse return error.InvalidValue].constructors;
 }
 
+/// A trailing world field of the associated world type belongs to the model,
+/// so public action inputs cannot supply or override its value.
+pub fn wireFields(module: *const ir.CoreModule, info: ir.MachineMetadata, fields: []const ir.Field) []const ir.Field {
+    if (fields.len == 0) return fields;
+    const trailing = fields[fields.len - 1];
+    if (!std.mem.eql(u8, module.interner.get(trailing.name), "world")) return fields;
+    const associated = world(module, info) orelse return fields;
+    return if (trailing.ty == associated.state_type) fields[0 .. fields.len - 1] else fields;
+}
+
+pub fn bindWorld(module: *const ir.CoreModule, allocator: std.mem.Allocator, info: ir.MachineMetadata, action: Value, world_state: ?Value) Error!Value {
+    if (world(module, info) == null) return action;
+    if (action != .variant) return error.InvalidValue;
+    for (try actionConstructors(module, info)) |constructor| {
+        if (constructor.name != action.variant.name) continue;
+        if (wireFields(module, info, constructor.fields).len == constructor.fields.len) return action;
+        const projection = world_state orelse return error.LiveWorldRequired;
+        const args = try std.mem.concat(allocator, Value, &.{ action.variant.args, &.{projection} });
+        return .{ .variant = .{ .name = action.variant.name, .args = args } };
+    }
+    return error.InvalidValue;
+}
+
 const SchemaMember = struct { name: []const u8, type: usize };
 const SchemaConstructor = struct { name: []const u8, arguments: []const SchemaMember };
 const SchemaType = struct {
@@ -66,6 +89,7 @@ const SchemaType = struct {
 const MachineSchema = struct {
     allocator: std.mem.Allocator,
     module: *const ir.CoreModule,
+    machine_info: ir.MachineMetadata,
     types: std.ArrayList(SchemaType) = .empty,
     declarations: std.AutoArrayHashMapUnmanaged(u32, usize) = .empty,
 
@@ -144,7 +168,8 @@ const MachineSchema = struct {
     fn completeDeclarations(self: *MachineSchema) Error!void {
         var index: usize = 0;
         while (index < self.declarations.count()) : (index += 1) {
-            const decl = self.module.type_decls.items[self.declarations.keys()[index]];
+            const decl_index = self.declarations.keys()[index];
+            const decl = self.module.type_decls.items[decl_index];
             const id = self.declarations.values()[index];
             const params = try self.allocator.alloc([]const u8, decl.params.len);
             for (decl.params, params) |param, *name| name.* = self.module.interner.get(param.name);
@@ -156,10 +181,15 @@ const MachineSchema = struct {
                 },
                 .sum => {
                     const constructors = try self.allocator.alloc(SchemaConstructor, decl.constructors.len);
+                    const action_type = self.module.types.items[@backingInt(self.machine_info.action_type)];
                     for (decl.constructors, constructors) |ctor, *dest| {
+                        const fields = if (action_type.decl == decl_index)
+                            wireFields(self.module, self.machine_info, ctor.fields)
+                        else
+                            ctor.fields;
                         dest.* = .{
                             .name = shortName(self.module.interner.get(ctor.name)),
-                            .arguments = try self.members(ctor.fields, id),
+                            .arguments = try self.members(fields, id),
                         };
                     }
                     self.types.items[id].constructors = constructors;
@@ -174,7 +204,7 @@ pub fn describeMachineJson(module: *const ir.CoreModule, allocator: std.mem.Allo
     const info = try machine(module, name);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var schema = MachineSchema{ .allocator = arena.allocator(), .module = module };
+    var schema = MachineSchema{ .allocator = arena.allocator(), .module = module, .machine_info = info };
     const init = try schema.members(module.signatures.items[@backingInt(info.init_fn)].params, null);
     const state_id = try schema.typeRef(info.state_type, null);
     const action_id = try schema.typeRef(info.action_type, null);
@@ -507,10 +537,18 @@ pub fn decodeArgs(module: *ir.CoreModule, allocator: std.mem.Allocator, machine_
 pub fn decodeAction(module: *ir.CoreModule, allocator: std.mem.Allocator, machine_info: ir.MachineMetadata, json: std.json.Value) Error!Value {
     const name = try field(json, "name");
     const args = try field(json, "args");
-    if (json.object.count() != 2) return error.InvalidValue;
-    const action_type = module.types.items[@backingInt(machine_info.action_type)];
-    const declaration = module.type_decls.items[action_type.decl orelse return error.InvalidValue];
-    return decodeVariant(module, allocator, declaration, null, name, args, 0);
+    if (json.object.count() != 2 or name != .string or args != .array) return error.InvalidValue;
+    for (try actionConstructors(module, machine_info)) |constructor| {
+        if (!std.mem.eql(u8, shortName(module.interner.get(constructor.name)), name.string)) continue;
+        const fields = wireFields(module, machine_info, constructor.fields);
+        if (args.array.items.len != fields.len) return error.InvalidValue;
+        const values = try allocator.alloc(Value, fields.len);
+        for (fields, args.array.items, values) |parameter, item, *value| {
+            value.* = try decodeValue(module, allocator, parameter.ty, item);
+        }
+        return .{ .variant = .{ .name = constructor.name, .args = values } };
+    }
+    return error.InvalidValue;
 }
 
 pub fn evalMachineInitJson(module: *ir.CoreModule, allocator: std.mem.Allocator, name: []const u8, input: []const u8, writer: *std.Io.Writer) Error!void {
@@ -525,7 +563,8 @@ pub fn evalMachineInitJson(module: *ir.CoreModule, allocator: std.mem.Allocator,
 pub fn evalMachineStepJson(module: *ir.CoreModule, allocator: std.mem.Allocator, name: []const u8, state_input: []const u8, action_input: []const u8, writer: *std.Io.Writer) Error!void {
     const info = try machine(module, name);
     const state = try decodeValue(module, allocator, info.state_type, try parse(allocator, state_input));
-    const action = try decodeAction(module, allocator, info, try parse(allocator, action_input));
+    const input = try decodeAction(module, allocator, info, try parse(allocator, action_input));
+    const action = try bindWorld(module, allocator, info, input, null);
     var evaluator = eval.Evaluator.init(module, allocator);
     const result = try outcome(module, try evaluator.call(info.step_fn, &.{ state, action }));
     var json: std.json.Stringify = .{ .writer = writer };

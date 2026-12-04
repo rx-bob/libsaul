@@ -3,6 +3,7 @@ const ir = @import("../ir/core.zig");
 const eval = @import("../kernel/eval.zig");
 const codec = @import("json_codec.zig");
 const coverage = @import("coverage.zig");
+const effects = @import("effects.zig");
 const premise = @import("premise.zig");
 const Inputs = @import("witness_inputs.zig").Inputs;
 const generator = @import("generator.zig");
@@ -90,10 +91,10 @@ pub fn writeSearch(run: *const coverage.Run, sources: []const @import("../fronte
         const environment = if (world_info) |info| try codec.actionConstructors(module, info) else &.{};
         const actions = try scratch.alloc(Action, service.len + environment.len);
         for (service, actions[0..service.len]) |constructor, *action| {
-            action.* = .{ .constructor = constructor, .environment = false, .arguments = try input.product(constructor.fields, null, 0) };
+            action.* = .{ .constructor = constructor, .environment = false, .arguments = try input.product(codec.wireFields(module, machine, constructor.fields), null, 0) };
         }
         for (environment, actions[service.len..]) |constructor, *action| {
-            action.* = .{ .constructor = constructor, .environment = true, .arguments = try input.product(constructor.fields, null, 0) };
+            action.* = .{ .constructor = constructor, .environment = true, .arguments = try input.product(codec.wireFields(module, world_info.?, constructor.fields), null, 0) };
         }
 
         var attempts: usize = 0;
@@ -112,6 +113,7 @@ pub fn writeSearch(run: *const coverage.Run, sources: []const @import("../fronte
                 const edge: Edge = .{ .action = value, .environment = action.environment };
                 const pre_state = if (edge.environment) node.world.? else node.state;
                 const action_machine = if (edge.environment) world_info.? else machine;
+                const projected = try codec.bindWorld(module, temporary, action_machine, value, node.world);
                 var decisions: []const usize = &.{};
                 var fuel = eval.Evaluator.default_fuel;
                 var first = true;
@@ -126,12 +128,12 @@ pub fn writeSearch(run: *const coverage.Run, sources: []const @import("../fronte
                     if (!edge.environment) evaluator.expected_effects = &expected_effects;
                     if (action_machine.has_choice) evaluator.choices = &choices;
                     evaluator.decisions = decisions;
-                    const outcome = try codec.outcome(module, try evaluator.call(action_machine.step_fn, &.{ pre_state, value }));
+                    const outcome = try codec.outcome(module, try evaluator.call(action_machine.step_fn, &.{ pre_state, projected }));
                     if (first and !edge.environment) {
                         for (goals) |*goal| {
                             const target = goal.target orelse continue;
                             if (goal.reached != null or goal.unavailable or target.unsupported != null) continue;
-                            if (target.observe(module, temporary, node.state, value) catch |err| switch (err) {
+                            if (target.observe(module, temporary, node.state, projected) catch |err| switch (err) {
                                 error.OutOfMemory => return error.OutOfMemory,
                                 else => unavailable: {
                                     goal.unavailable = true;
@@ -148,7 +150,7 @@ pub fn writeSearch(run: *const coverage.Run, sources: []const @import("../fronte
 
                     const successor = outcome.successor() orelse pre_state;
                     const forecast = if (edge.environment) successor else if (node.world) |world|
-                        try applyExpectedEffects(module, &evaluator, machine.name, world, expected_effects.items)
+                        try effects.forecastWorld(module, &evaluator, machine.name, world, expected_effects.items)
                     else
                         null;
                     try enqueue(module, &memory, candidate_allocator, &nodes, &seen, .{
@@ -206,26 +208,6 @@ pub fn writeSearch(run: *const coverage.Run, sources: []const @import("../fronte
     }
     try json.endArray();
     try json.endObject();
-}
-
-// A witness predicts one legal ordering of required calls. The real replay
-// supplies the actual calls and world, so optional effects never earn credit
-// based on this prediction alone.
-fn applyExpectedEffects(module: *const ir.CoreModule, evaluator: *eval.Evaluator, owner: ir.SymId, before: Value, expected: []const eval.ExpectedEffect) codec.Error!Value {
-    var world = before;
-    for (expected) |call| {
-        if (call.mode != .required and call.mode != .ordered) continue;
-        const effect = for (module.effects.items) |candidate| {
-            if (candidate.owner == owner and candidate.name == call.name) break candidate;
-        } else return error.InvalidOutcome;
-        const arguments = try evaluator.allocator.alloc(Value, call.arguments.len + 1);
-        arguments[0] = world;
-        @memcpy(arguments[1..], call.arguments);
-        const result = try evaluator.call(effect.function, arguments);
-        const world_field = module.interner.find("world") orelse return error.InvalidOutcome;
-        world = result.field(world_field) orelse return error.InvalidOutcome;
-    }
-    return world;
 }
 
 fn findTarget(run: *const coverage.Run, name: []const u8) ?premise.Target {

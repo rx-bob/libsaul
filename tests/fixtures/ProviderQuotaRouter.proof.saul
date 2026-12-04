@@ -2,47 +2,176 @@ require "ProviderQuotaRouter.laws.saul"
 
 implement ProviderQuotaRouter
   def init() : StepResult(ProviderQuotaRouter)
-    assigned = Assignments.new(alpha: true, beta: true)
-    StepResult.accepted(ProviderQuotaRouter.new(primary: assigned, reverse: assigned))
+    StepResult.accepted(ProviderQuotaRouter.new(primary: Map.new(t1: Option.some(Account.first), t2: Option.some(Account.second), t3: Option.none), reverse: Map.new(t1: Option.some(Account.first), t2: Option.some(Account.second), t3: Option.none)))
   end
 
-  on remove() do
-    primary = Assignments.new(alpha: false, beta: self.primary.beta)
-    reverse = Assignments.new(alpha: false, beta: self.reverse.beta)
-    self.with(primary: primary, reverse: reverse)
+  def put(self, index: Map(Topic, Option(Account)), topic: Topic, account: Account) : Map(Topic, Option(Account))
+    index.updated(topic, Option.some(account))
   end
 
-  on fallback() do
-    primary = Assignments.new(alpha: self.primary.alpha, beta: false)
-    reverse = Assignments.new(alpha: self.reverse.alpha, beta: false)
-    reject :out_of_quota, self.with(primary: primary, reverse: reverse)
+  def delete(self, index: Map(Topic, Option(Account)), topic: Topic) : Map(Topic, Option(Account))
+    index.updated(topic, Option.none)
+  end
+
+  def assign(self, topic: Topic, account: Account) : ProviderQuotaRouter
+    self.with(primary: self.put(self.primary, topic, account), reverse: self.put(self.reverse, topic, account))
+  end
+
+  def clear(self, topic: Topic) : ProviderQuotaRouter
+    self.with(primary: self.delete(self.primary, topic), reverse: self.delete(self.reverse, topic))
+  end
+
+  on remove(topic: Topic) do
+    self.clear(topic)
+  end
+
+  on route(topic: Topic, world: ProviderQuotaRouterWorld) do
+    first_active = world.first_owned and world.first_ttl.lookup(topic) > 0
+    second_active = world.second_owned and world.second_ttl.lookup(topic) > 0
+    first_free = world.first_owned and world.first_used < 30
+    second_free = world.second_owned and world.second_used < 30
+    if first_active and self.primary.lookup(topic) == Option.some(Account.first)
+      expect provider_query(Account.first, topic)
+      self
+    elsif second_active and self.primary.lookup(topic) == Option.some(Account.second)
+      expect provider_query(Account.second, topic)
+      self
+    elsif first_active and second_active
+      choose
+        expect provider_query(Account.first, topic)
+        self.assign(topic, Account.first)
+      or
+        expect provider_query(Account.second, topic)
+        self.assign(topic, Account.second)
+      end
+    elsif first_active
+      expect provider_query(Account.first, topic)
+      self.assign(topic, Account.first)
+    elsif second_active
+      expect provider_query(Account.second, topic)
+      self.assign(topic, Account.second)
+    elsif first_free and second_free
+      choose
+        expect provider_query(Account.first, topic)
+        self.assign(topic, Account.first)
+      or
+        expect provider_query(Account.second, topic)
+        self.assign(topic, Account.second)
+      end
+    elsif first_free
+      expect provider_query(Account.first, topic)
+      self.assign(topic, Account.first)
+    elsif second_free
+      expect provider_query(Account.second, topic)
+      self.assign(topic, Account.second)
+    else
+      reject :out_of_quota, self.clear(topic)
+    end
+  end
+
+  on fallback(topic: Topic, account: Account, world: ProviderQuotaRouterWorld) do
+    expect provider_query(account, topic)
+    if world.live(account, topic)
+      self.assign(topic, account)
+    elsif world.owned(account)
+      reject :out_of_quota, self.clear(topic)
+    else
+      reject :not_owned, self.clear(topic)
+    end
+  end
+
+  on validate_capacity(raw: Nat) do
+    guard raw <= 30, :capacity_out_of_range
+    self
   end
 end
 
-proof :alpha_indexes_agree do
+implement ProviderQuotaRouterWorld
+  def init() : StepResult(ProviderQuotaRouterWorld)
+    StepResult.accepted(ProviderQuotaRouterWorld.new(first_owned: true, second_owned: true, first_ttl: Map.new(t1: 7, t2: 0, t3: 0), second_ttl: Map.new(t1: 0, t2: 7, t3: 0), first_used: 30, second_used: 29))
+  end
+
+  def owned(self, account: Account) : Bool
+    if account == Account.first then self.first_owned else self.second_owned end
+  end
+
+  def remaining(self, account: Account, topic: Topic) : Nat
+    if account == Account.first then self.first_ttl.lookup(topic) else self.second_ttl.lookup(topic) end
+  end
+
+  def used(self, account: Account) : Nat
+    if account == Account.first then self.first_used else self.second_used end
+  end
+
+  def live(self, account: Account, topic: Topic) : Bool
+    self.owned(account) and (self.remaining(account, topic) > 0 or self.used(account) < 30)
+  end
+
+  def tick(self, leases: Map(Topic, Nat(0..7))) : Map(Topic, Nat(0..7))
+    Map.new(t1: leases.lookup(Topic.t1) - 1, t2: leases.lookup(Topic.t2) - 1, t3: leases.lookup(Topic.t3) - 1)
+  end
+
+  def expiry(self, ttl: Nat) : Nat
+    if ttl == 1 then 1 else 0 end
+  end
+
+  def released(self, leases: Map(Topic, Nat(0..7))) : Nat
+    self.expiry(leases.lookup(Topic.t1)) + self.expiry(leases.lookup(Topic.t2)) + self.expiry(leases.lookup(Topic.t3))
+  end
+
+  on advance_day() do
+    self.with(first_ttl: self.tick(self.first_ttl), second_ttl: self.tick(self.second_ttl), first_used: self.first_used - self.released(self.first_ttl), second_used: self.second_used - self.released(self.second_ttl))
+  end
+
+  on revoke(account: Account) do
+    if account == Account.first then self.with(first_owned: false) else self.with(second_owned: false) end
+  end
+
+  on fill_account(account: Account) do
+    if account == Account.first then self.with(first_used: 30) else self.with(second_used: 30) end
+  end
+
+  on external_query(account: Account, topic: Topic) do
+    self.provider_query(account, topic).world
+  end
+
+  def provider_query(self, account: Account, topic: Topic) : ProviderQuotaRouterWorld_provider_query_Effect
+    if not self.owned(account)
+      ProviderQuotaRouterWorld_provider_query_Effect.new(world: self, result: Result.err(:not_owned))
+    elsif self.remaining(account, topic) > 0
+      ProviderQuotaRouterWorld_provider_query_Effect.new(world: self, result: Result.ok(0))
+    elsif account == Account.first
+      if self.first_used < 30
+        next = self.with(first_ttl: self.first_ttl.updated(topic, 7), first_used: self.first_used + 1)
+        ProviderQuotaRouterWorld_provider_query_Effect.new(world: next, result: Result.ok(1))
+      else
+        ProviderQuotaRouterWorld_provider_query_Effect.new(world: self, result: Result.err(:out_of_quota))
+      end
+    else
+      if self.second_used < 30
+        next = self.with(second_ttl: self.second_ttl.updated(topic, 7), second_used: self.second_used + 1)
+        ProviderQuotaRouterWorld_provider_query_Effect.new(world: next, result: Result.ok(1))
+      else
+        ProviderQuotaRouterWorld_provider_query_Effect.new(world: self, result: Result.err(:out_of_quota))
+      end
+    end
+  end
+end
+
+proof :indexes_agree do
   init do
     qed
   end
   step do |router, act, ih|
     case act
-    when ProviderQuotaRouterAction.remove
-      qed
-    when ProviderQuotaRouterAction.fallback
-      qed
+    when ProviderQuotaRouterAction.remove(topic) then qed
+    when ProviderQuotaRouterAction.route(topic, world) then qed
+    when ProviderQuotaRouterAction.fallback(topic, account, world) then qed
+    when ProviderQuotaRouterAction.validate_capacity(raw) then qed
     end
   end
 end
 
-proof :beta_indexes_agree do
-  init do
-    qed
-  end
-  step do |router, act, ih|
-    case act
-    when ProviderQuotaRouterAction.remove
-      qed
-    when ProviderQuotaRouterAction.fallback
-      qed
-    end
-  end
+proof :reroutes_after_expiry do |router, topic, world|
+  qed
 end

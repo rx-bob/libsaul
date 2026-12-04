@@ -1,20 +1,48 @@
-record Assignments
-  alpha: Bool
-  beta: Bool
+type Topic
+  t1
+  t2
+  t3
+end
+
+type Account
+  first
+  second
 end
 
 machine ProviderQuotaRouter
-  field primary: Assignments
-  field reverse: Assignments
+  field primary: Map(Topic, Option(Account))
+  field reverse: Map(Topic, Option(Account))
+  world first_owned: Bool
+  world second_owned: Bool
+  world first_ttl: Map(Topic, Nat(0..7))
+  world second_ttl: Map(Topic, Nat(0..7))
+  world first_used: Nat(0..30)
+  world second_used: Nat(0..30)
   init()
-  action remove()
-  action fallback()
+  action remove(topic: Topic)
+  action route(topic: Topic, world: ProviderQuotaRouterWorld)
+  action fallback(topic: Topic, account: Account, world: ProviderQuotaRouterWorld)
+  action validate_capacity(raw: Nat)
+  env action advance_day()
+  env action revoke(account: Account)
+  env action fill_account(account: Account)
+  env action external_query(account: Account, topic: Topic)
+  effect provider_query(account: Account, topic: Topic): Result(Nat, Symbol)
+  monitor route
+  monitor fallback requires provider_query
 
-  invariant :alpha_indexes_agree do |router: ProviderQuotaRouter|
-    router.primary.alpha == router.reverse.alpha
+  invariant :indexes_agree do |router: ProviderQuotaRouter|
+    router.primary == router.reverse
   end
 
-  invariant :beta_indexes_agree do |router: ProviderQuotaRouter|
-    router.primary.beta == router.reverse.beta
+  law :reroutes_after_expiry do |router: ProviderQuotaRouter, topic: Topic, world: ProviderQuotaRouterWorld|
+    implies router.primary.lookup(topic) == Option.some(Account.first), implies world.first_ttl.lookup(topic) == 0, implies world.second_owned, implies world.second_ttl.lookup(topic) > 0, case router.route(topic, world)
+    when StepResult.accepted(next) then assigned_second(next, topic)
+    when StepResult.rejected(_) then false
+    end
   end
+end
+
+def assigned_second(router: ProviderQuotaRouter, topic: Topic) : Bool
+  router.primary.lookup(topic) == Option.some(Account.second)
 end
