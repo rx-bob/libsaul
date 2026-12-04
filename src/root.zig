@@ -17,7 +17,21 @@ pub const frontend = struct {
     pub const bundle = @import("frontend/bundle.zig");
 };
 
+pub const kernel = struct {
+    pub const typecheck = @import("kernel/typecheck.zig");
+    pub const trust = @import("kernel/trust.zig");
+    pub const termination = @import("kernel/termination.zig");
+    pub const value = @import("kernel/value.zig");
+    pub const eval = @import("kernel/eval.zig");
+    pub const simp = @import("kernel/simp.zig");
+    pub const proofcheck = @import("kernel/proofcheck.zig");
+};
+
 test {
+    _ = kernel.typecheck;
+    _ = kernel.trust;
+    _ = kernel.termination;
+    _ = kernel.eval;
     std.testing.refAllDecls(@This());
 }
 
