@@ -219,7 +219,107 @@ static void finite_choice_test(void) {
     saul_bundle_free(bundle);
 }
 
+static void world_replay_test(void) {
+    static const char laws[] =
+        "machine Router\n"
+        "  field reads: Nat\n"
+        "  world ttl: Nat\n"
+        "  world owned: Bool\n"
+        "  init()\n"
+        "  action probe()\n"
+        "  env action advance_day()\n"
+        "  env action revoke()\n"
+        "end\n";
+    static const char proof[] =
+        "require \"LAWS\"\n"
+        "implement Router\n"
+        "  def init() : StepResult(Router)\n"
+        "    StepResult.accepted(Router.new(reads: 0))\n"
+        "  end\n"
+        "  on probe() do\n"
+        "    self.with(reads: self.reads + 1)\n"
+        "  end\n"
+        "end\n"
+        "implement RouterWorld\n"
+        "  def init() : StepResult(RouterWorld)\n"
+        "    StepResult.accepted(RouterWorld.new(ttl: 7, owned: true))\n"
+        "  end\n"
+        "  on advance_day() do\n"
+        "    self.with(ttl: self.ttl - 1)\n"
+        "  end\n"
+        "  on revoke() do\n"
+        "    self.with(owned: false)\n"
+        "  end\n"
+        "end\n";
+    const SaulBytes advance = input("{\"name\":\"advance_day\",\"args\":[]}");
+    const SaulBytes revoke = input("{\"name\":\"revoke\",\"args\":[]}");
+    const SaulBytes probe = input("{\"name\":\"probe\",\"args\":[]}");
+    SaulBundle *bundle = saul_bundle_compile(input("LAWS"), input(laws), input("PROOF"), input(proof));
+    static const char bad_proof[] =
+        "require \"LAWS\"\n"
+        "implement Router\n"
+        "  def init() : StepResult(Router)\n"
+        "    StepResult.accepted(Router.new(reads: 0))\n"
+        "  end\n"
+        "  on probe() do\n"
+        "    self\n"
+        "  end\n"
+        "end\n"
+        "implement RouterWorld\n"
+        "  def init() : StepResult(RouterWorld)\n"
+        "    StepResult.accepted(RouterWorld.new(ttl: 7, owned: true))\n"
+        "  end\n"
+        "  on advance_day() do\n"
+        "    self.with(ttl: false)\n"
+        "  end\n"
+        "  on revoke() do\n"
+        "    self.with(owned: false)\n"
+        "  end\n"
+        "end\n";
+    SaulBundle *invalid = saul_bundle_compile(input("LAWS"), input(laws), input("PROOF"), input(bad_proof));
+    assert(invalid);
+    expect_and_free(saul_bundle_verify(invalid), "\"ok\":false");
+    assert(saul_replay_start(invalid, input("Router")) == NULL);
+    saul_bundle_free(invalid);
+    assert(bundle);
+    expect_and_free(saul_bundle_verify(bundle), "\"ok\":true");
+    assert(saul_replay_start(bundle, input("RouterWorld")) == NULL);
+    SaulReplay *left = saul_replay_start(bundle, input("Router"));
+    SaulReplay *right = saul_replay_start(bundle, input("Router"));
+    assert(left && right);
+    expect_and_free(saul_replay_world_read(left, input("ttl")), "InvalidReplayOrder");
+    expect_and_free(saul_replay_apply_environment(left, advance), "InvalidReplayOrder");
+    SaulReplay *replays[] = { left, right };
+    for (size_t i = 0; i < sizeof(replays) / sizeof(*replays); ++i) {
+        expect_and_free(saul_replay_begin_init(replays[i], input("[]")), "\"state_fields\":[\"reads\"]");
+        expect_and_free(saul_replay_world_read(replays[i], input("ttl")), "\"value\":7");
+        expect_and_free(saul_replay_finish_init(replays[i], input("{\"status\":\"accepted\",\"state\":{\"reads\":0}}")),
+                        "\"kind\":\"matched\"");
+    }
+    for (int day = 0; day < 6; ++day) {
+        expect_and_free(saul_replay_apply_environment(left, advance), "\"status\":\"accepted\"");
+    }
+    expect_and_free(saul_replay_world_read(left, input("ttl")), "\"value\":1");
+    expect_and_free(saul_replay_apply_environment(left, revoke), "\"status\":\"accepted\"");
+    expect_and_free(saul_replay_world_read(left, input("owned")), "\"value\":false");
+    expect_and_free(saul_replay_apply_environment(left, probe), "InvalidValue");
+    expect_and_free(saul_replay_world_read(left, input("reads")), "UnknownWorldField");
+    expect_and_free(saul_replay_apply_environment(left, advance), "\"status\":\"accepted\"");
+    expect_and_free(saul_replay_world_read(left, input("ttl")), "\"value\":0");
+    expect_and_free(saul_replay_world_read(right, input("ttl")), "\"value\":7");
+    expect_and_free(saul_replay_world_read(right, input("owned")), "\"value\":true");
+    expect_and_free(saul_replay_begin_action(left, probe), "\"ok\":true");
+    expect_and_free(saul_replay_apply_environment(left, advance), "InvalidReplayOrder");
+    expect_and_free(saul_replay_world_read(left, input("ttl")), "\"value\":0");
+    expect_and_free(saul_replay_finish_action(left, input("{\"status\":\"accepted\",\"state\":{\"reads\":1}}")),
+                    "\"kind\":\"matched\"");
+    expect_and_free(saul_machine_generate_traces(bundle, input("Router"), 42, 4, 8), "\"environment\":true");
+    for (size_t i = 0; i < sizeof(replays) / sizeof(*replays); ++i) saul_replay_free(replays[i]);
+    saul_bundle_free(bundle);
+}
+
 void saul_c_consumer_test(void) {
+    world_replay_test();
     finite_choice_test();
     test_machine_description();
     replay_account_test();

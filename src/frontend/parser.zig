@@ -16,6 +16,7 @@ pub const Parser = struct {
     lookahead: token_mod.Token,
     ast: ast_mod.Ast,
     expression_depth: usize = 0,
+    world_declaration: ?NodeId = null,
     pub const max_expression_depth = 256;
 
     pub fn init(allocator: std.mem.Allocator, source_id: span_mod.SourceId, source: []const u8) Parser {
@@ -38,6 +39,10 @@ pub const Parser = struct {
                 continue;
             };
             try declarations.append(self.allocator, decl);
+            if (self.world_declaration) |world| {
+                try declarations.append(self.allocator, world);
+                self.world_declaration = null;
+            }
             self.skipSeparators();
         }
         const span: span_mod.Span = if (declarations.items.len == 0) self.current.span else .{
@@ -186,8 +191,25 @@ pub const Parser = struct {
         const name = try self.expectIdentifier("expected machine name");
         self.skipSeparators();
         var kids: std.ArrayListUnmanaged(NodeId) = .empty;
+        var world: std.ArrayListUnmanaged(NodeId) = .empty;
         while (self.current.kind != .kw_end and self.current.kind != .eof) {
             const before = self.current.span.start;
+            if (self.current.kind == .identifier and std.mem.eql(u8, self.current.lexeme, "world")) {
+                _ = self.advance();
+                try world.append(self.allocator, try self.parseParam("expected world field name"));
+                self.skipSeparators();
+                continue;
+            }
+            if (self.current.kind == .identifier and std.mem.eql(u8, self.current.lexeme, "env")) {
+                _ = self.advance();
+                if (self.current.kind != .kw_action) {
+                    try self.errorAt(self.current.span, "expected 'action' after 'env'");
+                    return error.ExpectedDeclaration;
+                }
+                try world.append(self.allocator, try self.parseActionHeader());
+                self.skipSeparators();
+                continue;
+            }
             const item = switch (self.current.kind) {
                 .kw_field => blk: {
                     _ = self.advance();
@@ -208,7 +230,14 @@ pub const Parser = struct {
             self.skipSeparators();
         }
         const end = if (self.current.kind == .kw_end) self.advance() else self.current;
-        return self.node(.machine_decl, self.join(start.span, end.span), name.lexeme, "", kids.items);
+        const span = self.join(start.span, end.span);
+        const machine = try self.node(.machine_decl, span, name.lexeme, "", kids.items);
+        if (world.items.len != 0) {
+            const world_name = try std.fmt.allocPrint(self.allocator, "{s}World", .{name.lexeme});
+            try world.append(self.allocator, try self.node(.action_decl, name.span, "init", "init", &.{}));
+            self.world_declaration = try self.node(.machine_decl, span, world_name, name.lexeme, world.items);
+        }
+        return machine;
     }
 
     fn parseHeader(self: *Parser) !NodeId {

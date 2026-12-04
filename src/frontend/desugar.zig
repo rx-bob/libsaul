@@ -24,6 +24,7 @@ pub const Desugarer = struct {
         state: core.TypeId,
         action_name: []const u8,
         action_type: core.TypeId,
+        world_owner: ?core.SymId = null,
         init_fn: ?core.FnId = null,
         step_fn: ?core.FnId = null,
         actions: std.ArrayListUnmanaged(Action) = .empty,
@@ -154,7 +155,14 @@ pub const Desugarer = struct {
         const action_decl = try self.module.addTypeDecl(.{ .name = action_sym, .kind = .sum, .constructors = try constructors.toOwnedSlice(allocator), .role = self.role, .span = node.span });
         const action_type = try self.module.addTypeWithSpan(.{ .name = action_sym, .kind = .sum, .decl = action_decl }, node.span);
         try self.types.put(action_name, action_type);
-        try self.machines.append(allocator, .{ .name = node.name, .state = state, .action_name = action_name, .action_type = action_type, .actions = actions });
+        try self.machines.append(allocator, .{
+            .name = node.name,
+            .state = state,
+            .action_name = action_name,
+            .action_type = action_type,
+            .world_owner = if (node.op.len != 0) try self.module.intern(node.op) else null,
+            .actions = actions,
+        });
     }
 
     fn registerSignatures(self: *Desugarer) anyerror!void {
@@ -275,7 +283,7 @@ pub const Desugarer = struct {
         for (self.machines.items) |machine| {
             const init_fn = machine.init_fn orelse findFn(self.module, try self.module.intern(try std.fmt.allocPrint(self.module.allocator(), "{s}.init", .{machine.name}))) orelse continue;
             const step_fn = machine.step_fn orelse findFn(self.module, try self.module.intern(try std.fmt.allocPrint(self.module.allocator(), "{s}.step", .{machine.name}))) orelse continue;
-            try self.module.machines.append(self.module.allocator(), .{ .name = try self.module.intern(machine.name), .state_type = machine.state, .action_type = machine.action_type, .init_fn = init_fn, .step_fn = step_fn });
+            try self.module.machines.append(self.module.allocator(), .{ .name = try self.module.intern(machine.name), .state_type = machine.state, .action_type = machine.action_type, .init_fn = init_fn, .step_fn = step_fn, .world_owner = machine.world_owner });
         }
     }
 
@@ -343,7 +351,7 @@ pub const Desugarer = struct {
                 continue;
             };
             var branch_context = ExprContext.init(self, machine.name);
-            branch_context.allow_choice = self.role == .proof;
+            branch_context.allow_choice = self.role == .proof and machine.world_owner == null;
             try branch_context.bindings.append(self.module.allocator(), .{ .name = try self.module.intern("self"), .ty = machine.state });
             const params = self.ast.childIds(member_id);
             const handler_body = params[params.len - 1];
@@ -631,7 +639,7 @@ pub const Desugarer = struct {
                 for (ctor.fields, params) |field, *param| param.* = .{ .name = field.name, .ty = field.ty };
                 try actions.append(self.module.allocator(), .{ .name = action, .ctor = ctor.name, .params = params });
             }
-            return .{ .name = try self.module.allocator().dupe(u8, self.module.interner.get(metadata.name)), .state = metadata.state_type, .action_name = try self.module.allocator().dupe(u8, action_name), .action_type = metadata.action_type, .init_fn = metadata.init_fn, .step_fn = metadata.step_fn, .actions = actions };
+            return .{ .name = try self.module.allocator().dupe(u8, self.module.interner.get(metadata.name)), .state = metadata.state_type, .action_name = try self.module.allocator().dupe(u8, action_name), .action_type = metadata.action_type, .init_fn = metadata.init_fn, .step_fn = metadata.step_fn, .world_owner = metadata.world_owner, .actions = actions };
         }
         return null;
     }

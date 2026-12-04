@@ -8,7 +8,7 @@ const coverage = @import("coverage.zig");
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const Value = runtime.Value;
-const Error = codec.Error || error{ InvalidReplayOrder, ReplayTerminated };
+const Error = codec.Error || error{ InvalidReplayOrder, ReplayTerminated, NoWorld, UnknownWorldField };
 
 pub const Operation = enum { init, action };
 
@@ -17,6 +17,7 @@ const Pending = struct {
     operation: Operation,
     action: ?ir.SymId,
     expected: codec.Outcome,
+    initial_world: ?Value = null,
     branches: []const eval.Branch,
     choices: []const eval.Choice,
     action_value: ?Value,
@@ -28,6 +29,9 @@ pub const Session = struct {
     machine: ir.MachineMetadata,
     allocator: Allocator,
     state_memory: Arena,
+    world_memory: Arena,
+    world_machine: ?ir.MachineMetadata,
+    world_state: ?Value = null,
     state: ?Value = null,
     pending: ?Pending = null,
     terminated: bool = false,
@@ -35,11 +39,14 @@ pub const Session = struct {
     purpose: coverage.Purpose = .normal,
 
     pub fn start(module: *ir.CoreModule, allocator: Allocator, name: []const u8) Error!Session {
+        const machine = try codec.machine(module, name);
         return .{
             .module = module,
-            .machine = try codec.machine(module, name),
+            .machine = machine,
             .allocator = allocator,
             .state_memory = Arena.init(allocator),
+            .world_memory = Arena.init(allocator),
+            .world_machine = codec.world(module, machine),
         };
     }
 
@@ -54,6 +61,64 @@ pub const Session = struct {
     pub fn deinit(self: *Session) void {
         if (self.pending) |*pending| pending.memory.deinit();
         self.state_memory.deinit();
+        self.world_memory.deinit();
+    }
+
+    pub fn readWorld(self: *const Session, name: []const u8) Error![]u8 {
+        if (self.terminated) return error.ReplayTerminated;
+        if (self.world_machine == null) return error.NoWorld;
+        const world = self.world_state orelse if (self.pending) |pending|
+            pending.initial_world orelse return error.InvalidReplayOrder
+        else
+            return error.InvalidReplayOrder;
+        if (world != .record) return error.InvalidOutcome;
+        const value = for (world.record) |field| {
+            if (std.mem.eql(u8, self.module.interner.get(field.name), name)) break field.value;
+        } else return error.UnknownWorldField;
+        var output: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer output.deinit();
+        var json: std.json.Stringify = .{ .writer = &output.writer };
+        try json.beginObject();
+        try json.objectField("ok");
+        try json.write(true);
+        try json.objectField("value");
+        try codec.writeValue(&json, self.module, self.allocator, value);
+        try json.endObject();
+        return output.toOwnedSlice();
+    }
+
+    pub fn applyEnvironment(self: *Session, input: []const u8) Error![]u8 {
+        if (self.terminated) return error.ReplayTerminated;
+        const machine = self.world_machine orelse return error.NoWorld;
+        if (self.pending != null or self.world_state == null) return error.InvalidReplayOrder;
+        var arena = Arena.init(self.allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const action = try codec.decodeAction(self.module, scratch, machine, try codec.parse(scratch, input));
+        const old = try self.world_state.?.clone(&arena);
+        var evaluator = eval.Evaluator.init(self.module, scratch);
+        const result = try codec.outcome(self.module, try evaluator.call(machine.step_fn, &.{ old, action }));
+        var output: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer output.deinit();
+        var json: std.json.Stringify = .{ .writer = &output.writer };
+        try json.beginObject();
+        try json.objectField("ok");
+        try json.write(true);
+        try json.objectField("status");
+        try json.write(@tagName(result));
+        if (result == .rejected) {
+            try json.objectField("reason");
+            try json.write(self.module.interner.get(result.rejected.reason));
+        }
+        try json.endObject();
+        const reply = try output.toOwnedSlice();
+        if (result.successor()) |successor| {
+            self.world_memory.deinit();
+            self.world_memory = arena;
+            arena = Arena.init(self.allocator);
+            self.world_state = successor;
+        }
+        return reply;
     }
 
     pub fn beginReply(self: *const Session, operation: Operation) Error![]u8 {
@@ -108,6 +173,10 @@ pub const Session = struct {
             .operation = operation,
             .action = action_name,
             .expected = try codec.outcome(self.module, result),
+            .initial_world = if (operation == .init and self.world_machine != null)
+                try codec.initWorld(self.module, &evaluator, self.world_machine.?)
+            else
+                null,
             .branches = branches.items,
             .choices = choices.items,
             .action_value = action_value,
@@ -179,6 +248,13 @@ pub const Session = struct {
             }
         }
 
+        if (verdict.kind == .matched and pending.expected == .accepted) {
+            if (pending.initial_world) |world| {
+                errdefer _ = self.world_memory.reset(.free_all);
+                self.world_state = try world.clone(&self.world_memory);
+            }
+        }
+
         if (verdict.kind != .matched) {
             self.terminated = true;
         } else if (pending.expected == .rejected and operation == .init) {
@@ -199,6 +275,8 @@ pub const Session = struct {
         if (self.terminated) {
             _ = self.state_memory.reset(.free_all);
             self.state = null;
+            _ = self.world_memory.reset(.free_all);
+            self.world_state = null;
         }
         return bytes;
     }

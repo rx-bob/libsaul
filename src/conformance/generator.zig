@@ -43,24 +43,33 @@ pub fn generateTrace(module: *const ir.CoreModule, allocator: std.mem.Allocator,
     }
     if (result == .rejected or max_steps == 0) return .{ .init_args = init_args, .init_result = result, .steps = &.{} };
 
-    const node = module.types.items[@backingInt(info.action_type)];
-    const actions = module.type_decls.items[node.decl orelse return error.InvalidValue].constructors;
-    if (actions.len == 0) return .{ .init_args = init_args, .init_result = result, .steps = &.{} };
+    const world_info = codec.world(module, info);
+    var world_state = if (world_info) |world| try codec.initWorld(module, &evaluator, world) else null;
+    const actions = try codec.actionConstructors(module, info);
+    const environment_actions = if (world_info) |world| try codec.actionConstructors(module, world) else &.{};
+    const action_count = actions.len + environment_actions.len;
+    if (action_count == 0) return .{ .init_args = init_args, .init_result = result, .steps = &.{} };
     const steps = try allocator.alloc(codec.Step, max_steps);
     var state = result.accepted;
     var boundaries: std.ArrayList(Value) = .empty;
     for (steps) |*step| {
         boundaries.clearRetainingCapacity();
-        try collectNumeric(allocator, state, &boundaries);
-        const action = actions[random.uintLessThan(usize, actions.len)];
+        const index = random.uintLessThan(usize, action_count);
+        const environment = index >= actions.len;
+        const pre_state = if (environment) world_state.? else state;
+        try collectNumeric(allocator, pre_state, &boundaries);
+        const action = if (environment) environment_actions[index - actions.len] else actions[index];
         const args = try allocator.alloc(Value, action.fields.len);
         for (action.fields, args) |entry, *arg| {
             arg.* = try sample(module, allocator, random, .{ .id = entry.ty }, boundaries.items, 0);
         }
         const value: Value = .{ .variant = .{ .name = action.name, .args = args } };
-        const expected = try codec.outcome(module, try evaluator.call(info.step_fn, &.{ state, value }));
-        step.* = .{ .action = value, .expected = expected };
-        state = expected.successor() orelse state;
+        const function = if (environment) world_info.?.step_fn else info.step_fn;
+        const expected = try codec.outcome(module, try evaluator.call(function, &.{ pre_state, value }));
+        step.* = .{ .action = value, .expected = expected, .environment = environment };
+        if (expected.successor()) |successor| {
+            if (environment) world_state = successor else state = successor;
+        }
     }
     return .{ .init_args = init_args, .init_result = result, .steps = steps };
 }
@@ -179,11 +188,21 @@ pub fn simulate(module: *const ir.CoreModule, allocator: std.mem.Allocator, info
     const init_result = try codec.outcome(module, try evaluator.call(info.init_fn, init_args));
     if (init_result == .rejected) return .{ .init_args = init_args, .init_result = init_result, .steps = &.{} };
     var state = init_result.accepted;
+    const world_info = codec.world(module, info);
+    var world_state = if (world_info) |world| try codec.initWorld(module, &evaluator, world) else null;
+    const env_actions = if (world_info) |world| try codec.actionConstructors(module, world) else &.{};
     const steps = try allocator.alloc(codec.Step, actions.len);
     for (steps, actions) |*step, action| {
-        const result = try codec.outcome(module, try evaluator.call(info.step_fn, &.{ state, action }));
-        step.* = .{ .action = action, .expected = result };
-        state = result.successor() orelse state;
+        const environment = for (env_actions) |constructor| {
+            if (constructor.name == action.variant.name) break true;
+        } else false;
+        const function = if (environment) world_info.?.step_fn else info.step_fn;
+        const pre_state = if (environment) world_state.? else state;
+        const result = try codec.outcome(module, try evaluator.call(function, &.{ pre_state, action }));
+        step.* = .{ .action = action, .expected = result, .environment = environment };
+        if (result.successor()) |successor| {
+            if (environment) world_state = successor else state = successor;
+        }
     }
     return .{ .init_args = init_args, .init_result = init_result, .steps = steps };
 }

@@ -95,6 +95,16 @@ SaulBytes saul_replay_begin_init(SaulReplay* replay, SaulBytes args_json);
 SaulBytes saul_replay_finish_init(SaulReplay* replay, SaulBytes observation_json);
 SaulBytes saul_replay_begin_action(SaulReplay* replay, SaulBytes action_json);
 SaulBytes saul_replay_finish_action(SaulReplay* replay, SaulBytes observation_json);
+/* World fields and environment actions are separate from service observations.
+ * Read returns {"ok":true,"value":...} once initialization begins. Environment
+ * takes the usual named action and arguments and returns ok and status, plus
+ * a reason on rejection. Call it between initialized service actions.
+ * Machines without a world return NoWorld. The proof must implement the
+ * generated world initializer. If that initializer rejects, begin-init
+ * returns InvalidOutcome and leaves the session uninitialized.
+ */
+SaulBytes saul_replay_world_read(SaulReplay* replay, SaulBytes field);
+SaulBytes saul_replay_apply_environment(SaulReplay* replay, SaulBytes action_json);
 void saul_replay_free(SaulReplay* replay);
 
 /* A coverage run owns counts for one named, verified machine. Start returns

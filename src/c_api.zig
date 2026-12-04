@@ -247,6 +247,22 @@ export fn saul_replay_finish_action(playback: ?*SaulReplay, observation_json: Sa
     return replayFinish(playback, .action, observation_json);
 }
 
+export fn saul_replay_world_read(playback_ptr: ?*SaulReplay, field_name: SaulBytes) callconv(.c) SaulBytes {
+    const playback = playback_ptr orelse return diagnostic(error.InvalidReplay);
+    const name = field_name.slice() orelse return diagnostic(error.InvalidBytes);
+    playback.owner.acquire();
+    defer playback.owner.lock.unlock();
+    return SaulBytes.from(playback.session.readWorld(name) catch |err| return diagnostic(err));
+}
+
+export fn saul_replay_apply_environment(playback_ptr: ?*SaulReplay, action_json: SaulBytes) callconv(.c) SaulBytes {
+    const playback = playback_ptr orelse return diagnostic(error.InvalidReplay);
+    const input = action_json.slice() orelse return diagnostic(error.InvalidBytes);
+    playback.owner.acquire();
+    defer playback.owner.lock.unlock();
+    return SaulBytes.from(playback.session.applyEnvironment(input) catch |err| return diagnostic(err));
+}
+
 fn replayBegin(playback_ptr: ?*SaulReplay, operation: replay.Operation, bytes: SaulBytes) SaulBytes {
     const playback = playback_ptr orelse return diagnostic(error.InvalidReplay);
     const input = bytes.slice() orelse return diagnostic(error.InvalidBytes);

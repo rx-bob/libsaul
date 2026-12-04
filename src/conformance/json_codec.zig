@@ -15,15 +15,35 @@ pub const Outcome = union(enum) {
         };
     }
 };
-pub const Step = struct { action: Value, expected: Outcome };
+pub const Step = struct { action: Value, expected: Outcome, environment: bool = false };
 pub const Trace = struct { init_args: []const Value, init_result: Outcome, steps: []const Step };
 pub const Error = eval.Error || error{ InvalidJson, UnknownMachine, InvalidValue, InvalidOutcome, WriteFailed };
 
 pub fn machine(module: *const ir.CoreModule, name: []const u8) Error!ir.MachineMetadata {
     for (module.machines.items) |entry| {
-        if (std.mem.eql(u8, module.interner.get(entry.name), name)) return entry;
+        if (entry.world_owner == null and std.mem.eql(u8, module.interner.get(entry.name), name)) return entry;
     }
     return error.UnknownMachine;
+}
+
+pub fn world(module: *const ir.CoreModule, service: ir.MachineMetadata) ?ir.MachineMetadata {
+    for (module.machines.items) |entry| {
+        if (entry.world_owner == service.name) return entry;
+    }
+    return null;
+}
+
+pub fn initWorld(module: *const ir.CoreModule, evaluator: *eval.Evaluator, info: ir.MachineMetadata) Error!Value {
+    const initial = try outcome(module, try evaluator.call(info.init_fn, &.{}));
+    return switch (initial) {
+        .accepted => |value| value,
+        .rejected => error.InvalidOutcome,
+    };
+}
+
+pub fn actionConstructors(module: *const ir.CoreModule, info: ir.MachineMetadata) Error![]const ir.Constructor {
+    const node = module.types.items[@backingInt(info.action_type)];
+    return module.type_decls.items[node.decl orelse return error.InvalidValue].constructors;
 }
 
 const SchemaMember = struct { name: []const u8, type: usize };
@@ -251,6 +271,10 @@ pub fn writeTrace(json: *std.json.Stringify, module: *const ir.CoreModule, alloc
         try json.objectField("args");
         try writeValues(json, module, allocator, step.action.variant.args);
         try json.endObject();
+        if (step.environment) {
+            try json.objectField("environment");
+            try json.write(true);
+        }
         try json.objectField("expected");
         try writeOutcome(json, module, allocator, step.expected);
         try json.endObject();

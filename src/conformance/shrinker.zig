@@ -176,7 +176,12 @@ fn load(module: *ir.CoreModule, allocator: std.mem.Allocator, info: ir.MachineMe
     if (steps != .array) return error.InvalidValue;
     const actions = try allocator.alloc(Value, steps.array.items.len);
     for (steps.array.items, actions) |step, *action| {
-        action.* = try codec.decodeAction(module, allocator, info, try codec.field(step, "action"));
+        const action_json = try codec.field(step, "action");
+        const target = if (step.object.get("environment")) |environment| target: {
+            if (environment != .bool or !environment.bool) return error.InvalidValue;
+            break :target codec.world(module, info) orelse return error.InvalidValue;
+        } else info;
+        action.* = try codec.decodeAction(module, allocator, target, action_json);
     }
     return .{ .init_args = @constCast(args), .actions = actions };
 }

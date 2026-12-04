@@ -70,7 +70,15 @@ pub fn stepResultSuccessorIndex(name: []const u8, arguments: usize) ?usize {
     return null;
 }
 
-pub const MachineMetadata = struct { name: SymId, state_type: TypeId, action_type: TypeId, init_fn: FnId, step_fn: FnId };
+pub const MachineMetadata = struct {
+    name: SymId,
+    state_type: TypeId,
+    action_type: TypeId,
+    init_fn: FnId,
+    step_fn: FnId,
+    /// Set on the internal machine that owns a service machine's world.
+    world_owner: ?SymId = null,
+};
 
 pub const Expr = union(enum) {
     variable: SymId,
