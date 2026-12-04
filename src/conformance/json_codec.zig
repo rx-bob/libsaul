@@ -84,6 +84,7 @@ const SchemaType = struct {
     key_type: ?usize = null,
     value_type: ?usize = null,
     bounds: ?ir.Bounds = null,
+    prelude: ?[]const u8 = null,
     index: ?u16 = null,
 };
 
@@ -98,6 +99,9 @@ const MachineSchema = struct {
         if (self.declarations.get(decl)) |id| return id;
         const definition = self.module.type_decls.items[decl];
         const id = self.types.items.len;
+        const name = self.module.interner.get(definition.name);
+        const prelude = if (definition.role == .prelude and
+            (std.mem.eql(u8, name, "Option") or std.mem.eql(u8, name, "Result"))) name else null;
         try self.types.append(self.allocator, .{
             .id = id,
             .kind = switch (definition.kind) {
@@ -105,7 +109,8 @@ const MachineSchema = struct {
                 .sum => .sum,
                 else => return error.InvalidValue,
             },
-            .name = self.module.interner.get(definition.name),
+            .name = name,
+            .prelude = prelude,
         });
         try self.declarations.put(self.allocator, decl, id);
         return id;
@@ -239,7 +244,7 @@ pub fn describeMachineJson(module: *const ir.CoreModule, allocator: std.mem.Allo
     try schema.completeDeclarations();
     std.json.Stringify.value(.{
         .ok = true,
-        .schema_version = .{ .major = @as(u32, 1), .minor = @as(u32, 5) },
+        .schema_version = .{ .major = @as(u32, 1), .minor = @as(u32, 6) },
         .machine = module.interner.get(info.name),
         .init = init,
         .state_type = state_id,

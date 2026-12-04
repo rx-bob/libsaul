@@ -171,7 +171,7 @@ static void test_machine_description(void) {
     saul_bundle_free(bundle);
     assert(first.ptr && second.ptr && first.len == second.len);
     assert(memcmp(first.ptr, second.ptr, first.len) == 0);
-    assert(contains(first, "\"schema_version\":{\"major\":1,\"minor\":5}"));
+    assert(contains(first, "\"schema_version\":{\"major\":1,\"minor\":6}"));
     assert(contains(first, "\"machine\":\"Account\""));
     assert(!contains(first, "\"world_type\""));
     assert(contains(first, "\"effects\":[]"));
@@ -609,6 +609,8 @@ static void check_router_description(SaulBundle *bundle, SaulBytes machine) {
     size_t result_decl = read_schema_id(description, expected);
     snprintf(expected, sizeof(expected), "{\"id\":%zu,\"kind\":\"sum\",\"name\":\"Result\"", result_decl);
     assert(contains(description, expected));
+    assert(contains(description, "\"prelude\":\"Option\""));
+    assert(contains(description, "\"prelude\":\"Result\""));
     size_t nat = read_schema_id(description, "{\"name\":\"raw\",\"type\":");
     snprintf(expected, sizeof(expected), "{\"id\":%zu,\"kind\":\"application\",\"declaration\":%zu,"
         "\"type_arguments\":[%zu,", result_type, result_decl, nat);

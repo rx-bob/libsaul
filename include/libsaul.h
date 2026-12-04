@@ -30,7 +30,7 @@ SaulBytes saul_bundle_verify(SaulBundle* bundle);
 /* Describe a single verified machine as UTF-8 JSON. The returned bytes own
  * their contents and may outlive bundle. Errors have {"ok":false,"error":"..."}.
  *
- * A successful document has ok=true, schema_version={major:1,minor:5}, machine
+ * A successful document has ok=true, schema_version={major:1,minor:6}, machine
  * (the declared name), init (ordered members), state_type and action_type
  * (type IDs), and types (the reachable type graph). Reject unsupported major
  * versions and malformed documents. Empty collections are represented by [].
@@ -50,6 +50,8 @@ SaulBytes saul_bundle_verify(SaulBundle* bundle);
  *   record       name, parameters (names), fields (ordered members)
  *   sum          name, parameters (names), constructors (ordered entries with
  *                declared name and arguments, an ordered member array)
+ *                Since minor 6, the prelude Option and Result declarations
+ *                carry a prelude discriminator with the declaration name.
  *   application  declaration (record/sum ID), type_arguments (ordered IDs)
  *   map          key_type (payload-free sum ID), value_type (type ID)
  *   parameter    declaration (its declaring record/sum ID), index (zero-based
