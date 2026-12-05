@@ -13,6 +13,8 @@ typedef struct SaulBundle SaulBundle;
 typedef struct SaulReplay SaulReplay;
 typedef struct SaulCoverage SaulCoverage;
 typedef struct SaulShrinker SaulShrinker;
+typedef struct SaulFrontier SaulFrontier;
+typedef struct SaulFiniteTuples SaulFiniteTuples;
 
 typedef struct SaulBytes {
     const uint8_t* ptr;
@@ -234,6 +236,40 @@ void saul_shrinker_free(SaulShrinker* shrinker);
 
 void saul_bytes_free(SaulBytes bytes);
 void saul_bundle_free(SaulBundle* bundle);
+
+/* Independent breadth-first session. The caller owns and frees each session;
+ * all input slices are borrowed only during a call. Replies are owned SaulBytes
+ * freed with saul_bytes_free. The caller compares model and subject before
+ * visiting a state and supplies canonical, complete equality keys for both.
+ * Supply all roots (parent=-1) before taking the first queued node; children
+ * are accepted only for the current node returned by next. Input must
+ * be a JSON value: initialization arguments for roots and action objects for
+ * children. Duplicate equality compares both keys byte-for-byte, not hashes.
+ * Visit returns {ok:true,kind:inserted|duplicate,id} or {ok:true,kind:limit};
+ * errors are {ok:false,error}. The caller retains the pending edge on a limit
+ * or mismatch. Path returns the ordered JSON array of input fragments. next
+ * returns -1 when empty. Work reservation is atomic and never consumes the
+ * budget on failure. Free cancels all remaining work and releases all memory.
+ * Each session is externally synchronized and independent of all bundles. */
+SaulFrontier* saul_frontier_start(uint32_t max_states, uint64_t max_work);
+bool saul_frontier_reserve(SaulFrontier* frontier, uint64_t amount);
+SaulBytes saul_frontier_visit(SaulFrontier* frontier, int64_t parent, SaulBytes input_json, SaulBytes model_key, SaulBytes host_key);
+int64_t saul_frontier_next(SaulFrontier* frontier);
+SaulBytes saul_frontier_path(SaulFrontier* frontier, uint64_t id);
+void saul_frontier_free(SaulFrontier* frontier);
+
+/* Lazy ordered Cartesian product. domain_json is an array of descriptors
+ * {"type":"int","min":"decimal","max":"decimal"} or
+ * {"type":"bool","min":false,"max":true}. Integer bounds are canonical
+ * signed decimal strings of arbitrary size. The last coordinate varies
+ * fastest. Zero coordinates yield one empty tuple. Start returns NULL for an
+ * invalid domain or allocation failure. next returns owned JSON bytes of
+ * {ok:true,done:false,values:[...]} or {ok:true,done:true}, or an error reply.
+ * Integer tokens are exact; a caller must parse them without floating point.
+ * Free cancels enumeration and releases all memory. */
+SaulFiniteTuples* saul_finite_tuples_start(SaulBytes domain_json);
+SaulBytes saul_finite_tuples_next(SaulFiniteTuples* tuples);
+void saul_finite_tuples_free(SaulFiniteTuples* tuples);
 
 #ifdef __cplusplus
 }

@@ -475,7 +475,51 @@ static void effect_replay_test(void) {
     saul_bundle_free(bundle);
 }
 
+static void frontier_test(void) {
+    SaulFrontier *a = saul_frontier_start(2, 3), *b = saul_frontier_start(4, 20);
+    assert(a && b);
+    expect_and_free(saul_frontier_visit(a, -1, input("[0]"), input("model"), input("host")), "\"id\":0");
+    expect_and_free(saul_frontier_visit(a, -1, input("[1]"), input("model"), input("other")), "\"id\":1");
+    char borrowed_root[] = "[2]";
+    expect_and_free(saul_frontier_visit(b, -1, input(borrowed_root), input("model"), input("host")), "\"id\":0");
+    borrowed_root[1] = '9';
+    expect_and_free(saul_frontier_visit(a, 0, input("{}"), input("new"), input("host")), "InvalidParentOrder");
+    assert(saul_frontier_reserve(a, 2));
+    assert(!saul_frontier_reserve(a, 2));
+    assert(saul_frontier_reserve(a, 1));
+    assert(saul_frontier_next(a) == 0);
+    expect_and_free(saul_frontier_visit(a, -1, input("[3]"), input("m"), input("h")), "RootsClosed");
+    expect_and_free(saul_frontier_visit(a, 0, input("{\"name\":\"take\",\"args\":[]}"), input("model"), input("host")), "\"kind\":\"duplicate\"");
+    expect_and_free(saul_frontier_visit(a, 0, input("{}"), input("new"), input("host")), "\"kind\":\"limit\"");
+    expect_and_free(saul_frontier_visit(a, 0, input("invalid"), input("new"), input("host")), "InvalidJson");
+    assert(saul_frontier_next(a) == 1);
+    expect_and_free(saul_frontier_visit(a, 0, input("{}"), input("new"), input("host")), "InvalidParentOrder");
+    assert(saul_frontier_next(a) == -1);
+    expect_and_free(saul_frontier_path(a, 1), "[[1]]");
+    saul_frontier_free(a); /* cancellation leaves other sessions intact */
+    assert(saul_frontier_next(b) == 0);
+    expect_and_free(saul_frontier_visit(b, 0, input("{\"name\":\"take\",\"args\":[]}"), input("m2"), input("host")), "\"id\":1");
+    expect_and_free(saul_frontier_path(b, 1), "[[2],{\"name\":\"take\",\"args\":[]}]");
+    expect_and_free(saul_frontier_path(b, 2), "InvalidNode");
+    saul_frontier_free(b);
+    SaulFiniteTuples *tuples = saul_finite_tuples_start(input("[{\"type\":\"int\",\"min\":\"18446744073709551616\",\"max\":\"18446744073709551617\"},{\"type\":\"bool\",\"min\":false,\"max\":true}]"));
+    assert(tuples);
+    expect_and_free(saul_finite_tuples_next(tuples), "[18446744073709551616,false]");
+    expect_and_free(saul_finite_tuples_next(tuples), "[18446744073709551616,true]");
+    expect_and_free(saul_finite_tuples_next(tuples), "[18446744073709551617,false]");
+    expect_and_free(saul_finite_tuples_next(tuples), "[18446744073709551617,true]");
+    expect_and_free(saul_finite_tuples_next(tuples), "\"done\":true");
+    saul_finite_tuples_free(tuples);
+    tuples = saul_finite_tuples_start(input("[]"));
+    assert(tuples);
+    expect_and_free(saul_finite_tuples_next(tuples), "\"values\":[]");
+    expect_and_free(saul_finite_tuples_next(tuples), "\"done\":true");
+    saul_finite_tuples_free(tuples);
+    assert(!saul_finite_tuples_start(input("[{\"type\":\"int\",\"min\":\"01\",\"max\":\"2\"}]")));
+}
+
 void saul_c_consumer_test(void) {
+    frontier_test();
     effect_replay_test();
     world_replay_test();
     finite_choice_test();

@@ -457,3 +457,97 @@ export fn saul_bundle_free(bundle_ptr: ?*SaulBundle) callconv(.c) void {
         allocator.destroy(handle);
     }
 }
+
+const Frontier = @import("conformance/finite.zig").Frontier;
+const SaulFrontier = struct {
+    session: Frontier,
+    roots_closed: bool = false,
+    active_node: ?usize = null,
+};
+
+export fn saul_frontier_start(max_states: u32, max_work: u64) callconv(.c) ?*SaulFrontier {
+    const handle = allocator.create(SaulFrontier) catch return null;
+    handle.* = .{ .session = Frontier.init(allocator, max_states, max_work) };
+    return handle;
+}
+
+export fn saul_frontier_reserve(handle: ?*SaulFrontier, amount: u64) callconv(.c) bool {
+    return if (handle) |frontier| frontier.session.reserve(amount) else false;
+}
+
+export fn saul_frontier_visit(handle: ?*SaulFrontier, parent: i64, input: SaulBytes, model: SaulBytes, host: SaulBytes) callconv(.c) SaulBytes {
+    const frontier = handle orelse return diagnostic(error.InvalidFrontier);
+    if (parent < -1) return diagnostic(error.InvalidParent);
+    if (parent == -1 and frontier.roots_closed) return diagnostic(error.RootsClosed);
+    const input_json = input.slice() orelse return diagnostic(error.InvalidBytes);
+    const model_key = model.slice() orelse return diagnostic(error.InvalidBytes);
+    const host_key = host.slice() orelse return diagnostic(error.InvalidBytes);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, input_json, .{ .parse_numbers = false }) catch return diagnostic(error.InvalidJson);
+    parsed.deinit();
+    const node: ?usize = if (parent == -1) null else std.math.cast(usize, parent) orelse return diagnostic(error.InvalidParent);
+    if (node) |id| {
+        if (frontier.active_node == null or frontier.active_node.? != id) return diagnostic(error.InvalidParentOrder);
+    }
+    const result = frontier.session.visit(node, input_json, model_key, host_key) catch |err| return diagnostic(err);
+    const reply = switch (result) {
+        .inserted => |id| std.fmt.allocPrint(allocator, "{{\"ok\":true,\"kind\":\"inserted\",\"id\":{d}}}", .{id}),
+        .duplicate => |id| std.fmt.allocPrint(allocator, "{{\"ok\":true,\"kind\":\"duplicate\",\"id\":{d}}}", .{id}),
+        .limit => allocator.dupe(u8, "{\"ok\":true,\"kind\":\"limit\"}"),
+    } catch return empty_bytes;
+    return SaulBytes.from(reply);
+}
+
+export fn saul_frontier_next(handle: ?*SaulFrontier) callconv(.c) i64 {
+    const frontier = handle orelse return -1;
+    frontier.roots_closed = true;
+    const id = frontier.session.next() orelse { frontier.active_node = null; return -1; };
+    frontier.active_node = id;
+    return std.math.cast(i64, id) orelse -1;
+}
+
+export fn saul_frontier_path(handle: ?*SaulFrontier, id: u64) callconv(.c) SaulBytes {
+    const frontier = handle orelse return diagnostic(error.InvalidFrontier);
+    const index = std.math.cast(usize, id) orelse return diagnostic(error.InvalidNode);
+    const fragments = frontier.session.path(allocator, index) catch |err| return diagnostic(err);
+    defer allocator.free(fragments);
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    output.writer.writeByte('[') catch return empty_bytes;
+    for (fragments, 0..) |fragment, i| {
+        if (i != 0) output.writer.writeByte(',') catch return empty_bytes;
+        output.writer.writeAll(fragment) catch return empty_bytes;
+    }
+    output.writer.writeByte(']') catch return empty_bytes;
+    return SaulBytes.from(output.toOwnedSlice() catch return empty_bytes);
+}
+
+export fn saul_frontier_free(handle: ?*SaulFrontier) callconv(.c) void {
+    const frontier = handle orelse return;
+    frontier.session.deinit();
+    allocator.destroy(frontier);
+}
+
+const SaulFiniteTuples = struct { tuples: @import("conformance/finite.zig").Tuples };
+
+export fn saul_finite_tuples_start(input: SaulBytes) callconv(.c) ?*SaulFiniteTuples {
+    const json = input.slice() orelse return null;
+    const tuples = @import("conformance/finite.zig").Tuples.init(allocator, json) catch return null;
+    const handle = allocator.create(SaulFiniteTuples) catch {
+        var cleanup = tuples;
+        cleanup.deinit();
+        return null;
+    };
+    handle.* = .{ .tuples = tuples };
+    return handle;
+}
+
+export fn saul_finite_tuples_next(handle: ?*SaulFiniteTuples) callconv(.c) SaulBytes {
+    const tuples = handle orelse return diagnostic(error.InvalidTuples);
+    return SaulBytes.from(tuples.tuples.next(allocator) catch |err| return diagnostic(err));
+}
+
+export fn saul_finite_tuples_free(handle: ?*SaulFiniteTuples) callconv(.c) void {
+    const tuples = handle orelse return;
+    tuples.tuples.deinit();
+    allocator.destroy(tuples);
+}

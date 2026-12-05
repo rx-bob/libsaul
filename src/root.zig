@@ -28,6 +28,7 @@ pub const kernel = struct {
 };
 
 pub const conformance = struct {
+    pub const finite = @import("conformance/finite.zig");
     pub const witness = @import("conformance/witness.zig");
     pub const replay = @import("conformance/replay.zig");
     pub const coverage = @import("conformance/coverage.zig");
@@ -46,6 +47,7 @@ test {
     _ = kernel.termination;
     _ = kernel.eval;
     _ = conformance.json_codec;
+    _ = conformance.finite;
     std.testing.refAllDecls(@This());
 }
 
