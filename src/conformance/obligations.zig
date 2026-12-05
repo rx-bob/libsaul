@@ -21,7 +21,9 @@ pub fn write(
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
+    const identity = @import("coverage.zig").contractId(sources);
     var export_ir: Export = .{
+        .contract_id = &identity,
         .allocator = arena.allocator(),
         .module = module,
         .machine = machine,
@@ -52,6 +54,7 @@ const Export = struct {
     allocator: std.mem.Allocator,
     module: *const ir.CoreModule,
     machine: ir.MachineMetadata,
+    contract_id: []const u8,
     diagnostic: Diagnostic = undefined,
     functions: std.json.ObjectMap = .empty,
     active: std.AutoHashMapUnmanaged(ir.FnId, void) = .empty,
@@ -94,6 +97,7 @@ const Export = struct {
         return self.object(.{
             .ok = Json{ .bool = true },
             .version = Json{ .integer = version },
+            .contract_id = str(self.contract_id),
             .machine = str(machine_name),
             .state = fields,
             .init = init,

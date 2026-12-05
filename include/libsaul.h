@@ -72,7 +72,8 @@ SaulBytes saul_machine_describe(SaulBundle* bundle, SaulBytes machine);
  * bytes own their contents and may outlive bundle. Release with saul_bytes_free.
  * Unsupported nodes return ok=false with node and source coordinates.
  *
- * Success returns ok=true, version, machine, ordered state members, init and
+ * Success returns ok=true, version, contract_id (same source identity as the
+ * coverage report), machine, ordered state members, init and
  * step definitions (params, result type, body), ordered actions (name, qualified
  * constructor, params), invariants (name, params, body), and functions (reachable
  * helper definitions keyed by qualified name). A member has name and type.
