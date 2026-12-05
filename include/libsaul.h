@@ -63,6 +63,28 @@ SaulBytes saul_bundle_verify(SaulBundle* bundle);
  * write keys in declaration order. Decoders also accept a different order.
  */
 SaulBytes saul_machine_describe(SaulBundle* bundle, SaulBytes machine);
+/* Export constructor, dispatcher, and verified invariant assumptions for a
+ * deterministic primitive machine. Request schema version 1. Returned UTF-8
+ * bytes own their contents and may outlive bundle. Release with saul_bytes_free.
+ * Unsupported nodes return ok=false with node and source coordinates.
+ *
+ * Success returns ok=true, version, machine, ordered state members, init and
+ * step definitions (params, result type, body), ordered actions (name, qualified
+ * constructor, params), invariants (name, params, body), and functions (reachable
+ * helper definitions keyed by qualified name). A member has name and type.
+ * Types have kind (bool, nat, int, symbol, record, action, result). Bounded types
+ * have inclusive lower and upper as decimal strings.
+ *
+ * Expression objects have an op. Literals carry value (integer decimal string,
+ * boolean, or symbol string). Variable and field names, callable names and
+ * constructor names are explicit. Calls and constructors have ordered args.
+ * Match arms are ordered and carry pattern and body. If expressions choose
+ * exactly one of then and else. Nat subtraction saturates at zero and integer
+ * arithmetic is unbounded. StepResult.rejected has a reason and preserves the
+ * step pre-state. The $reject_with_successor builtin carries reason and state.
+ */
+#define SAUL_OBLIGATION_EXPORT_VERSION 1u
+SaulBytes saul_machine_export_obligations(SaulBundle* bundle, SaulBytes machine, uint32_t version);
 SaulBytes saul_machine_init(SaulBundle* bundle, SaulBytes machine, SaulBytes args_json);
 /* A rejected outcome has a reason and includes state when the action declares
  * a rejected successor. Reason-only rejection outcomes preserve the old state.

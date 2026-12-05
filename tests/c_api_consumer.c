@@ -77,6 +77,12 @@ static void replay_account_test(void) {
     };
     SaulBundle *bundle = saul_bundle_compile(input("LAWS"), input(laws), input("PROOF"), input(proof));
     assert(bundle);
+    SaulBytes export = saul_machine_export_obligations(bundle, input("Account"), SAUL_OBLIGATION_EXPORT_VERSION);
+    SaulBytes repeated = saul_machine_export_obligations(bundle, input("Account"), SAUL_OBLIGATION_EXPORT_VERSION);
+    assert(export.len == repeated.len && export.ptr != repeated.ptr);
+    assert(memcmp(export.ptr, repeated.ptr, export.len) == 0);
+    saul_bytes_free(repeated);
+    expect_and_free(saul_machine_export_obligations(bundle, input("Account"), 0), "UnsupportedObligationVersion");
     expect_and_free(saul_machine_step(bundle, input("Account"), input("{\"balance\":11}"), input(clear)), cleared);
     assert(saul_replay_start(bundle, input("Unknown")) == NULL);
     assert(saul_coverage_start(bundle, input("Unknown")) == NULL);
@@ -142,6 +148,9 @@ static void replay_account_test(void) {
     expect_and_free(saul_coverage_report(NULL), "InvalidCoverage");
     for (size_t i = 0; i < sizeof(sessions) / sizeof(*sessions); ++i) saul_replay_free(sessions[i]);
     saul_replay_free(NULL);
+    assert(contains(export, "\"version\":1"));
+    expect_and_free(export, "$reject_with_successor");
+
 }
 
 static void test_machine_description(void) {

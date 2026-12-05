@@ -1,6 +1,7 @@
 const std = @import("std");
 const Bundle = @import("frontend/bundle.zig").Bundle;
 const codec = @import("conformance/json_codec.zig");
+const obligations = @import("conformance/obligations.zig");
 const witness = @import("conformance/witness.zig");
 const replay = @import("conformance/replay.zig");
 const coverage = @import("conformance/coverage.zig");
@@ -32,6 +33,7 @@ const SaulBundle = struct {
     lock: std.atomic.Mutex = .unlocked,
     refs: std.atomic.Value(usize) = .init(1),
     verified: ?bool = null,
+    obligation_exports: std.AutoHashMapUnmanaged(@import("ir/core.zig").SymId, []const u8) = .empty,
 
     fn acquire(self: *SaulBundle) void {
         while (!self.lock.tryLock()) std.atomic.spinLoopHint();
@@ -111,6 +113,26 @@ export fn saul_machine_describe(bundle_ptr: ?*SaulBundle, machine_name: SaulByte
     defer out.deinit();
     codec.describeMachineJson(&handle.bundle.module, allocator, name, &out.writer) catch |err| return diagnostic(err);
     return SaulBytes.from(out.toOwnedSlice() catch |err| return diagnostic(err));
+}
+
+export fn saul_machine_export_obligations(bundle_ptr: ?*SaulBundle, machine_name: SaulBytes, version: u32) callconv(.c) SaulBytes {
+    const handle = bundle_ptr orelse return diagnostic(error.InvalidBundle);
+    const name = machine_name.slice() orelse return diagnostic(error.InvalidBytes);
+    if (version != obligations.version) return diagnostic(error.UnsupportedObligationVersion);
+    handle.acquire();
+    defer handle.lock.unlock();
+    if (!(handle.ensureVerified() catch |err| return diagnostic(err))) return diagnostic(error.UnverifiedBundle);
+    const machine = codec.machine(&handle.bundle.module, name) catch |err| return diagnostic(err);
+    if (handle.obligation_exports.get(machine.name)) |cached| return owned(cached);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    obligations.write(&handle.bundle.module, machine, handle.bundle.sources, allocator, &out.writer) catch |err| return diagnostic(err);
+    const result = out.toOwnedSlice() catch |err| return diagnostic(err);
+    handle.obligation_exports.put(allocator, machine.name, result) catch |err| {
+        allocator.free(result);
+        return diagnostic(err);
+    };
+    return owned(result);
 }
 
 export fn saul_machine_init(bundle_ptr: ?*SaulBundle, machine_name: SaulBytes, args_json: SaulBytes) callconv(.c) SaulBytes {
@@ -428,6 +450,9 @@ export fn saul_bytes_free(bytes: SaulBytes) callconv(.c) void {
 export fn saul_bundle_free(bundle_ptr: ?*SaulBundle) callconv(.c) void {
     const handle = bundle_ptr orelse return;
     if (handle.refs.fetchSub(1, .acq_rel) == 1) {
+        var exports = handle.obligation_exports.valueIterator();
+        while (exports.next()) |entry| allocator.free(entry.*);
+        handle.obligation_exports.deinit(allocator);
         handle.bundle.deinit();
         allocator.destroy(handle);
     }
