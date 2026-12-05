@@ -89,6 +89,13 @@ SaulBytes saul_machine_describe(SaulBundle* bundle, SaulBytes machine);
  */
 #define SAUL_OBLIGATION_EXPORT_VERSION 1u
 SaulBytes saul_machine_export_obligations(SaulBundle* bundle, SaulBytes machine, uint32_t version);
+/* Compose one typed primitive model expression for either C/CBMC or SMT-LIB.
+ * Request is JSON {dialect:"c"|"smt", op:string, args:[{sort:"int"|"bool",term:string}]}.
+ * Returns owned JSON {ok:true,sort,term} or {ok:false,error}; free with
+ * saul_bytes_free. Inputs are borrowed for this call. Terms are trusted host
+ * compiler expressions, not text from an untrusted source. Nat.- saturates.
+ * Numeric SMT terms retain unbounded integer semantics. */
+SaulBytes saul_model_render(SaulBytes request_json);
 SaulBytes saul_machine_init(SaulBundle* bundle, SaulBytes machine, SaulBytes args_json);
 /* A rejected outcome has a reason and includes state when the action declares
  * a rejected successor. Reason-only rejection outcomes preserve the old state.

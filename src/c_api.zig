@@ -551,3 +551,9 @@ export fn saul_finite_tuples_free(handle: ?*SaulFiniteTuples) callconv(.c) void 
     tuples.tuples.deinit();
     allocator.destroy(tuples);
 }
+
+export fn saul_model_render(input: SaulBytes) callconv(.c) SaulBytes {
+    const request = input.slice() orelse return diagnostic(error.InvalidBytes);
+    const result = @import("conformance/model_terms.zig").render(allocator, request) catch |err| return diagnostic(err);
+    return SaulBytes.from(result);
+}

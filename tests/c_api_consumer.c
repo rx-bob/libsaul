@@ -519,6 +519,8 @@ static void frontier_test(void) {
 }
 
 void saul_c_consumer_test(void) {
+    expect_and_free(saul_model_render(input("{\"dialect\":\"smt\",\"op\":\"Nat.-\",\"args\":[{\"sort\":\"int\",\"term\":\"x\"},{\"sort\":\"int\",\"term\":\"y\"}]}")), "(ite (< x y) 0 (- x y))");
+    expect_and_free(saul_model_render(input("{\"dialect\":\"c\",\"op\":\"Nat.-\",\"args\":[{\"sort\":\"int\",\"term\":\"x\"},{\"sort\":\"bool\",\"term\":\"y\"}]}")), "InvalidModelSort");
     frontier_test();
     effect_replay_test();
     world_replay_test();
