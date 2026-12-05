@@ -1280,6 +1280,10 @@ test "finite replay samples from the observed choice and preserves ambiguous pat
     var bundle = try Bundle.compile(testing.allocator, "LAWS", local_laws, "PROOF", local_proof);
     defer bundle.deinit();
     try testing.expect(try saul.verify(&bundle, testing.io));
+    var description: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer description.deinit();
+    try codec.describeMachineJson(&bundle.module, testing.allocator, "Choice", &description.writer);
+    try expectContains(description.written(), "\"has_choice\":true");
     var batch: std.Io.Writer.Allocating = .init(testing.allocator);
     defer batch.deinit();
     try generator.generateTraces(&bundle.module, testing.allocator, "Choice", 5, 2, 8, &batch.writer);

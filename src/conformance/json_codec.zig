@@ -244,7 +244,8 @@ pub fn describeMachineJson(module: *const ir.CoreModule, allocator: std.mem.Allo
     try schema.completeDeclarations();
     std.json.Stringify.value(.{
         .ok = true,
-        .schema_version = .{ .major = @as(u32, 1), .minor = @as(u32, 6) },
+        .schema_version = .{ .major = @as(u32, 1), .minor = @as(u32, 7) },
+        .has_choice = info.has_choice,
         .machine = module.interner.get(info.name),
         .init = init,
         .state_type = state_id,
