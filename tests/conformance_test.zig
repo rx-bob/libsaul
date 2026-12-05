@@ -1920,3 +1920,19 @@ test "empty option comparisons retain type and ambiguity diagnostics" {
         } else return error.MissingScopedTypeError;
     }
 }
+
+test "numeric shrinking traverses public action inputs with an implicit world" {
+    var bundle = try Bundle.compile(testing.allocator, "ProviderQuotaRouter.laws.saul", @embedFile("fixtures/ProviderQuotaRouter.laws.saul"), "ProviderQuotaRouter.proof.saul", @embedFile("fixtures/ProviderQuotaRouter.proof.saul"));
+    defer bundle.deinit();
+    const trace =
+        \\{"init_args":[],"steps":[{"environment":true,"action":{"name":"advance_day","args":[]}},{"action":{"name":"route","args":[{"$variant":"t1","$args":[]}]}},{"action":{"name":"validate_capacity","args":[8]}}]}
+    ;
+    var shrinker = try ShrinkSession.start(&bundle.module, testing.allocator, "ProviderQuotaRouter", trace);
+    defer shrinker.deinit();
+    var saw_numeric = false;
+    while (try shrinker.next()) |proposal| {
+        if (std.mem.indexOf(u8, proposal, "\"args\":[0]") != null) saw_numeric = true;
+        try shrinker.report(false);
+    }
+    try testing.expect(saw_numeric);
+}

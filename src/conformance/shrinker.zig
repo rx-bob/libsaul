@@ -249,15 +249,22 @@ fn numericAt(module: *const ir.CoreModule, machine: ir.MachineMetadata, trace: *
     for (trace.init_args, init.params) |*arg, param| {
         if (numericIn(module, arg, .{ .id = param.ty }, &remaining)) |value| return value;
     }
-    const action_type = module.types.items[@backingInt(machine.action_type)];
-    const actions = module.type_decls.items[action_type.decl.?].constructors;
+    const environment = codec.world(module, machine);
     for (trace.actions) |*action| {
-        const ty = ty: {
-            for (actions) |candidate| if (candidate.name == action.variant.name) break :ty machine.action_type;
-            const environment = codec.world(module, machine) orelse continue;
-            break :ty environment.action_type;
-        };
-        if (numericIn(module, action, .{ .id = ty }, &remaining)) |value| return value;
+        for ([_]?ir.MachineMetadata{ machine, environment }) |maybe_owner| {
+            const owner = maybe_owner orelse continue;
+            const constructors = codec.actionConstructors(module, owner) catch continue;
+            for (constructors) |ctor| {
+                if (ctor.name != action.variant.name) continue;
+                // Replay inputs omit the implicit world supplied by the model.
+                const fields = codec.wireFields(module, owner, ctor.fields);
+                for (@constCast(action.variant.args), fields) |*arg, field| {
+                    if (numericIn(module, arg, .{ .id = field.ty }, &remaining)) |target| return target;
+                }
+                break;
+            } else continue;
+            break;
+        }
     }
     return null;
 }
